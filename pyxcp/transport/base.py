@@ -3,6 +3,7 @@
 import abc
 import threading
 import typing
+from collections import defaultdict
 from collections import deque
 from datetime import datetime
 from enum import IntEnum
@@ -18,7 +19,7 @@ from ..utils import flatten
 from ..utils import hexDump
 from ..utils import SHORT_SLEEP
 from pyxcp.config import Configuration
-
+from pyxcp.custom_patches.daqlist import DaqDataHandler
 
 class FrameAcquisitionPolicy:
     """
@@ -42,7 +43,7 @@ class FrameAcquisitionPolicy:
         return self._frame_types_to_filter_out
 
     def feed(self, frame_type: types.FrameCategory, counter: int, timestamp: float, payload: bytes) -> None:
-        ...
+        pass
 
     def finalize(self) -> None:
         """
@@ -84,9 +85,10 @@ class LegacyFrameAcquisitionPolicy(FrameAcquisitionPolicy):
         }
 
     def feed(self, frame_type: types.FrameCategory, counter: int, timestamp: float, payload: bytes) -> None:
-        # print(f"{frame_type.name:8} {counter:6}  {timestamp:7.7f} {hexDump(payload)}")
-        if frame_type not in self.filtered_out:
-            self.QUEUE_MAP.get(frame_type).append((counter, timestamp, payload))
+        """Process incoming data (to be implemented)."""
+        queue = self.QUEUE_MAP.get(frame_type)
+        if frame_type not in self.filtered_out and queue is not None:
+            queue.append((counter, timestamp, payload))
 
 
 class FrameRecorderPolicy(FrameAcquisitionPolicy):
@@ -181,12 +183,15 @@ class BaseTransport(metaclass=abc.ABCMeta):
         self.timer_restart_event = threading.Event()
         self.timing = Timing()
         self.resQueue = deque()
+        self.daqQueue = deque()
+        self.evQueue = deque()
+        self.servQueue = deque()
         self.listener = threading.Thread(
             target=self.listen,
             args=(),
             kwargs={},
         )
-
+        self.daq_data_handler = DaqDataHandler()  # DAQ data handler instance
         self.first_daq_timestamp = None
 
         self.timestamp_origin = time()
@@ -243,6 +248,11 @@ class BaseTransport(metaclass=abc.ABCMeta):
                 if not ignore_timeout:
                     MSG = f"Response timed out (timeout={self.timeout}s)"
                     self.policy.feed(types.FrameCategory.METADATA, self.counterSend, perf_counter(), bytes(MSG, "ascii"))
+                    # ensure the bus is closed so the port is freed
+                    try:
+                        self.close()
+                    except Exception:
+                        pass
                     raise types.XcpTimeoutError(MSG) from None
                 else:
                     self.timing.stop()
@@ -388,6 +398,8 @@ class BaseTransport(metaclass=abc.ABCMeta):
             else:
                 timestamp = 0.0
             self.policy.feed(types.FrameCategory.DAQ, self.counterReceived, timestamp, response)
+            self.daqQueue.append((response, self.counterReceived, length, timestamp))
+            self.daq_data_handler._process_daq_data_simple(response)
 
 
 def createTransport(name, *args, **kws):
