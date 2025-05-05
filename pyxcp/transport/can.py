@@ -308,7 +308,7 @@ class Can(BaseTransport):
         self.can_id_master = Identifier(self.config.get("CAN_ID_MASTER"))
         self.can_id_slave = Identifier(self.config.get("CAN_ID_SLAVE"))
         # CODE START to add DAQ list CAN IDs
-        self.daq_list_can_ids = self._load_daq_identifiers(self.config)        # Start from DAQ0 and go upwards
+        self.daq_list_can_ids = self._load_daq_identifiers(self.config)  # Start from DAQ0 and go upwards
         # CODE END to add DAQ list CAN IDs
         self.canInterface.loadConfig(config)
         self.canInterface.init(self, self.dataReceived)
@@ -323,9 +323,9 @@ class Can(BaseTransport):
 
     def _load_daq_identifiers(self, config):
         """Load DAQ list CAN IDs from configuration.
-        
+
         Searches for CAN_ID_DAQ0, CAN_ID_DAQ1, etc. until no more are found.
-        
+
         Returns:
             list: List of Identifier objects for DAQ channels
         """
@@ -340,12 +340,12 @@ class Can(BaseTransport):
             n += 1  # Increment to check for the next DAQ
         return daq_list_can_ids
         # CODE START to add DAQ list CAN IDs
-        
+
     def dataReceived(self, payload: bytes, recv_timestamp: float = None):
         self.processResponse(
             payload,
             len(payload),
-            counter=(self.counterReceived + 1) & 0xffff,
+            counter=(self.counterReceived + 1) & 0xFFFF,
             recv_timestamp=recv_timestamp,
         )
 

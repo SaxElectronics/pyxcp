@@ -21,6 +21,7 @@ from ..utils import SHORT_SLEEP
 from pyxcp.config import Configuration
 from pyxcp.custom_patches.daqlist import DaqDataHandler
 
+
 class FrameAcquisitionPolicy:
     """
     Base class for all frame acquisition policies.

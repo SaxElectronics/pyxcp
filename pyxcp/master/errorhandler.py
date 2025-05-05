@@ -139,6 +139,7 @@ class Repeater:
                 - REPEAT_2_TIMES (two times)
                 - REPEAT_INF_TIMES ("forever")
     """
+
     logger = logger
 
     REPEAT = 1
