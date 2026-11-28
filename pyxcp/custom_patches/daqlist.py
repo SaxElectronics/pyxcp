@@ -1,6 +1,8 @@
-# -*- coding: utf-8 -*-
 from collections import defaultdict
 from collections import deque
+import logging
+
+logger = logging.getLogger("pyxcp.custom_patches.daqlist")
 
 
 class DaqDataHandler:
@@ -30,7 +32,8 @@ class DaqDataHandler:
         self.sorted_daq_data[daq_list_number].append((odt_entry_number, data_to_append))
 
         # Debug: Log the appended data
-        print(f"Appended data to DAQ list {daq_list_number}, ODT entry {odt_entry_number}: {data_to_append}")
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(f"Appended data to DAQ list {daq_list_number}, ODT entry {odt_entry_number}: {data_to_append}")
 
         # # Check for wraparound
         if odt_entry_number < self.odt_entry_counters[daq_list_number]:
@@ -55,7 +58,7 @@ class DaqDataHandler:
         Returns:
             list: A list of tuples containing the ODT entry number and the data for the sample point.
         """
-        if daq_list_number in self.sorted_daq_data and self.sorted_daq_data[daq_list_number]:
+        if self.sorted_daq_data.get(daq_list_number):
             return self.sorted_daq_data[daq_list_number].popleft()
         return None
 
@@ -69,6 +72,6 @@ class DaqDataHandler:
         Returns:
             list: A list of tuples containing the ODT entry number and the data for the sample point.
         """
-        if daq_list_number in self.complete_samples and self.complete_samples[daq_list_number]:
+        if self.complete_samples.get(daq_list_number):
             return self.complete_samples[daq_list_number].popleft()
         return None

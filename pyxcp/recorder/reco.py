@@ -12,6 +12,7 @@ See
 
 -  ``_ for reading.
 """
+
 import enum
 import mmap
 import struct
@@ -45,8 +46,6 @@ class XcpLogCategory(enum.IntEnum):
 
 class XcpLogFileParseError(Exception):
     """Log file is damaged is some way."""
-
-    pass
 
 
 class XcpLogFileCapacityExceededError(Exception):

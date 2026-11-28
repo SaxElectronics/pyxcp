@@ -1,13 +1,13 @@
 #!/usr/bin/env python
-"""Implements error-handling according to XCP spec.
-"""
+"""Implements error-handling according to XCP spec."""
+
 import functools
 import logging
 import threading
 import time
 import types
 from collections import namedtuple
-from typing import Generic, List, Optional, TypeVar
+from typing import Generic, TypeVar
 
 import can
 
@@ -16,6 +16,25 @@ from pyxcp.types import COMMAND_CATEGORIES, XcpError, XcpResponseError, XcpTimeo
 
 
 handle_errors = True  # enable/disable XCP error-handling.
+
+# Thread-local flag to suppress logging for expected XCP negative responses
+
+
+_thread_flags = threading.local()
+
+
+def set_suppress_xcp_error_log(value: bool) -> None:
+    try:
+        _thread_flags.suppress_xcp_error_log = bool(value)
+    except Exception:  # nosec B110 - fallback is intentional
+        pass
+
+
+def is_suppress_xcp_error_log() -> bool:
+    try:
+        return bool(getattr(_thread_flags, "suppress_xcp_error_log", False))
+    except Exception:
+        return False
 
 
 class SingletonBase:
@@ -143,14 +162,32 @@ class Repeater:
                 - REPEAT (one time)
                 - REPEAT_2_TIMES (two times)
                 - REPEAT_INF_TIMES ("forever")
+        max_retries: int, optional
+            User-configurable maximum retry count. If provided:
+                - -1: infinite retries (XCP standard behavior)
+                - 0: no retries
+                - >0: maximum number of retries
+            Overrides initial_value if set and not -1.
     """
 
     REPEAT = 1
     REPEAT_2_TIMES = 2
     INFINITE = -1
 
-    def __init__(self, initial_value: int):
-        self._counter = initial_value
+    def __init__(self, initial_value: int, max_retries: int = None):
+        # Apply max_retries override if configured
+        if max_retries is not None:
+            if max_retries == Repeater.INFINITE:
+                # User explicitly wants infinite retries
+                self._counter = Repeater.INFINITE
+            else:
+                # User wants limited retries (0 or positive)
+                self._counter = max_retries
+        else:
+            # No override, use XCP standard behavior
+            self._counter = initial_value
+        self._initial_value = initial_value
+        self._max_retries = max_retries
         # print("\tREPEATER ctor", hex(id(self)))
 
     def repeat(self):
@@ -194,7 +231,168 @@ class Handler:
         if error_code is not None:
             self._error_code = error_code
         self._repeater = None
-        self.logger = logging.getLogger("PyXCP")
+        self.logger = logging.getLogger("pyxcp.master.errorhandler")
+
+    def _diagnostics_enabled(self) -> bool:
+        try:
+            app = getattr(self.instance, "config", None)
+            if app is None:
+                return True
+            general = getattr(app, "general", None)
+            if general is None:
+                return True
+            return bool(getattr(general, "diagnostics_on_failure", True))
+        except Exception:
+            return True
+
+    def _build_transport_diagnostics(self) -> str:
+        try:
+            transport = getattr(self.instance, "transport", None)
+            if transport is None:
+                return ""
+            if hasattr(transport, "_build_diagnostics_dump"):
+                return transport._build_diagnostics_dump()  # type: ignore[attr-defined]
+        except Exception:  # nosec B110 - fallback is intentional
+            pass
+        return ""
+
+    def _append_diag(self, msg: str) -> str:
+        # Suppress diagnostics entirely when XCP error logging is suppressed (e.g., try_command probing)
+        if is_suppress_xcp_error_log():
+            return msg
+        if not self._diagnostics_enabled():
+            return msg
+        diag = self._build_transport_diagnostics()
+        if not diag:
+            return msg
+        # Prefer a Rich-formatted table for compact, readable diagnostics.
+        try:
+            header = "--- Diagnostics (for troubleshooting) ---"
+            body = diag
+            if "\n" in diag and diag.startswith("--- Diagnostics"):
+                header, body = diag.split("\n", 1)
+
+            # Try to parse the structured JSON body produced by transports
+            import json as _json  # Local import to avoid hard dependency at module import time
+
+            payload = _json.loads(body)
+            transport_params = payload.get("transport_params") or {}
+            last_pdus = payload.get("last_pdus") or []
+
+            # Try to use rich if available
+            try:
+                from rich.console import Console
+                from rich.table import Table
+                from rich.panel import Panel
+                from textwrap import shorten
+
+                console = Console(file=None, force_terminal=False, width=120, record=True, markup=False)
+
+                # Transport parameters table
+                tp_table = Table(title="Transport Parameters", title_style="bold", show_header=True, header_style="bold magenta")
+                tp_table.add_column("Key", style="cyan", no_wrap=True)
+                tp_table.add_column("Value", style="white")
+                from rich.markup import escape as _escape
+
+                for k, v in (transport_params or {}).items():
+                    # Convert complex values to compact repr
+                    sv = repr(v)
+                    sv = shorten(sv, width=80, placeholder="…")
+                    tp_table.add_row(_escape(str(k)), _escape(sv))
+
+                # Last PDUs table (most recent last)
+                pdu_table = Table(
+                    title="Last PDUs (most recent last)", title_style="bold", show_header=True, header_style="bold magenta"
+                )
+                for col in ("dir", "cat", "ctr", "ts", "len", "data"):
+                    pdu_table.add_column(col, no_wrap=(col in {"dir", "cat", "ctr", "len"}), style="white")
+                for pdu in last_pdus:
+                    try:
+                        dir_ = str(pdu.get("dir", ""))
+                        cat = str(pdu.get("cat", ""))
+                        ctr = str(pdu.get("ctr", ""))
+                        # Format timestamp: convert ns -> s with 5 decimals if numeric
+                        ts_val = pdu.get("ts", "")
+                        try:
+                            ts_num = int(ts_val)
+                            ts = f"{ts_num / 1_000_000_000:.5f}"
+                        except Exception:
+                            ts = str(ts_val)
+                        ln = str(pdu.get("len", ""))
+                        # Prefer showing actual data content; avoid repr quotes
+                        data_val = pdu.get("data", "")
+                        try:
+                            if isinstance(data_val, (bytes, bytearray, list, tuple)):
+                                # Lazily import to avoid hard dependency
+                                from pyxcp.utils import hexDump as _hexDump
+
+                                data_str = _hexDump(data_val)
+                            else:
+                                data_str = str(data_val)
+                        except Exception:
+                            data_str = str(data_val)
+                        # Shorten potentially huge values to keep table compact
+                        from textwrap import shorten as _shorten
+
+                        ts = _shorten(ts, width=20, placeholder="…")
+                        data = _shorten(data_str, width=40, placeholder="…")
+                        # Escape strings to avoid Rich markup interpretation (e.g., '[' ']' in hex dumps)
+                        dir_e = _escape(dir_)
+                        cat_e = _escape(cat)
+                        ctr_e = _escape(ctr)
+                        ts_e = _escape(ts)
+                        ln_e = _escape(ln)
+                        data_e = _escape(data)
+                        pdu_table.add_row(dir_e, cat_e, ctr_e, ts_e, ln_e, data_e)
+                    except Exception:
+                        # If anything odd in structure, add a single-cell row with repr
+                        from textwrap import shorten as _shorten
+
+                        pdu_table.add_row(_shorten(repr(pdu), width=80, placeholder="…"), "", "", "", "", "")
+
+                # Combine into a single panel and capture as text
+                console.print(Panel.fit(tp_table, title=header))
+                if last_pdus:
+                    console.print(pdu_table)
+                # Capture the rendered output (not used currently but may be logged in future)
+                _ = console.export_text(clear=False)
+
+            except Exception:
+                # Rich not available or rendering failed; fallback to compact logger lines
+                self.logger.error(header)
+                if transport_params:
+                    self.logger.error("transport_params: %s", transport_params)
+                if last_pdus:
+                    self.logger.error("last_pdus (most recent last):")
+                    for pdu in last_pdus:
+                        try:
+                            ts_val = pdu.get("ts", "")
+                            try:
+                                ts_num = int(ts_val)
+                                ts_fmt = f"{ts_num / 1_000_000_000:.5f}"
+                            except Exception:
+                                ts_fmt = str(ts_val)
+                            data_val = pdu.get("data", "")
+                            if isinstance(data_val, (bytes, bytearray, list, tuple)):
+                                from pyxcp.utils import hexDump as _hexDump
+
+                                data_str = _hexDump(data_val)
+                            else:
+                                data_str = str(data_val)
+                            pdu_copy = dict(pdu)
+                            pdu_copy["ts"] = ts_fmt
+                            pdu_copy["data"] = data_str
+                            self.logger.error("%s", pdu_copy)
+                        except Exception:
+                            self.logger.error("%s", pdu)
+        except Exception:
+            # As a last resort, emit the whole diagnostics blob verbatim
+            try:
+                for line in diag.splitlines():
+                    self.logger.error(line)
+            except Exception:  # nosec B110 - fallback is intentional
+                pass
+        return msg
 
     def __str__(self):
         return f"Handler(func = {func_name(self.func)} -- {self.arguments} service = {self.service} error_code = {self.error_code})"
@@ -252,7 +450,10 @@ class Handler:
             elif item == PreAction.START_STOP_X:
                 raise NotImplementedError("Pre-action START_STOP_X")
             elif item == PreAction.REINIT_DAQ:
-                raise NotImplementedError("Pre-action REINIT_DAQ")
+                # FREE_DAQ clears dynamic DAQ configuration
+                # Required when re-allocating DAQ lists
+                fn = Function(self.instance.freeDaq, Arguments())
+                result_pre_actions.append(fn)
             elif item == PreAction.DISPLAY_ERROR:
                 pass
             elif item == PreAction.DOWNLOAD:
@@ -268,16 +469,16 @@ class Handler:
             if item == Action.NONE:
                 pass
             elif item == Action.DISPLAY_ERROR:
-                raise SystemExit("Could not proceed due to unhandled error (DISPLAY_ERROR).", self.error_code)
+                raise SystemExit(self._append_diag("Could not proceed due to unhandled error (DISPLAY_ERROR)."), self.error_code)
             elif item == Action.RETRY_SYNTAX:
-                raise SystemExit("Could not proceed due to unhandled error (RETRY_SYNTAX).", self.error_code)
+                raise SystemExit(self._append_diag("Could not proceed due to unhandled error (RETRY_SYNTAX)."), self.error_code)
             elif item == Action.RETRY_PARAM:
-                raise SystemExit("Could not proceed due to unhandled error (RETRY_PARAM).", self.error_code)
+                raise SystemExit(self._append_diag("Could not proceed due to unhandled error (RETRY_PARAM)."), self.error_code)
             elif item == Action.USE_A2L:
-                raise SystemExit("Could not proceed due to unhandled error (USE_A2L).", self.error_code)
+                raise SystemExit(self._append_diag("Could not proceed due to unhandled error (USE_A2L)."), self.error_code)
             elif item == Action.USE_ALTERATIVE:
                 raise SystemExit(
-                    "Could not proceed due to unhandled error (USE_ALTERATIVE).", self.error_code
+                    self._append_diag("Could not proceed due to unhandled error (USE_ALTERATIVE)."), self.error_code
                 )  # TODO: check alternatives.
             elif item == Action.REPEAT:
                 repetitionCount = Repeater.REPEAT
@@ -286,14 +487,28 @@ class Handler:
             elif item == Action.REPEAT_INF_TIMES:
                 repetitionCount = Repeater.INFINITE
             elif item == Action.RESTART_SESSION:
-                raise SystemExit("Could not proceed due to unhandled error (RESTART_SESSION).", self.error_code)
+                raise SystemExit(self._append_diag("Could not proceed due to unhandled error (RESTART_SESSION)."), self.error_code)
             elif item == Action.TERMINATE_SESSION:
-                raise SystemExit("Could not proceed due to unhandled error (TERMINATE_SESSION).", self.error_code)
+                raise SystemExit(
+                    self._append_diag("Could not proceed due to unhandled error (TERMINATE_SESSION)."), self.error_code
+                )
             elif item == Action.SKIP:
                 pass
             elif item == Action.NEW_FLASH_WARE:
-                raise SystemExit("Could not proceed due to unhandled error (NEW_FLASH_WARE)", self.error_code)
-        return result_pre_actions, result_actions, Repeater(repetitionCount)
+                raise SystemExit(self._append_diag("Could not proceed due to unhandled error (NEW_FLASH_WARE)"), self.error_code)
+
+        # Get max_retries from configuration
+        max_retries = None
+        try:
+            config = getattr(self.instance, "config", None)
+            if config is not None:
+                general = getattr(config, "general", None)
+                if general is not None:
+                    max_retries = getattr(general, "max_retries", None)
+        except Exception:  # nosec B110 - config fallback is intentional
+            pass
+
+        return result_pre_actions, result_actions, Repeater(repetitionCount, max_retries=max_retries)
 
 
 T = TypeVar("T")
@@ -303,7 +518,7 @@ class HandlerStack(Generic[T]):
     """"""
 
     def __init__(self) -> None:
-        self._stack: List[T] = []
+        self._stack: list[T] = []
 
     def push(self, value: T):
         if value != self.tos():
@@ -313,7 +528,7 @@ class HandlerStack(Generic[T]):
         if len(self) > 0:
             self._stack.pop()
 
-    def tos(self) -> Optional[T]:
+    def tos(self) -> T | None:
         if len(self) > 0:
             return self._stack[-1]
         else:
@@ -344,7 +559,7 @@ class Executor(SingletonBase):
     def __init__(self):
         self.handlerStack = HandlerStack()
         self.repeater = None
-        self.logger = logging.getLogger("PyXCP")
+        self.logger = logging.getLogger("pyxcp.master.errorhandler")
         self.previous_error_code = None
         self.error_code = None
         self.func = None
@@ -366,6 +581,48 @@ class Executor(SingletonBase):
                     # self.logger.critical(f"XcpResponseError [{e.get_error_code()}]")
                     self.error_code = e.get_error_code()
                     handler.error_code = self.error_code
+                    try:
+                        svc = getattr(inst.service, "name", None)
+                        # Derive a human-friendly error name if available
+                        try:
+                            err_name = (
+                                getattr(XcpError, int(self.error_code)).name
+                                if hasattr(XcpError, "__members__")
+                                else str(self.error_code)
+                            )
+                        except Exception:
+                            # Fallbacks: try enum-style .name or string conversion
+                            err_name = getattr(self.error_code, "name", None) or str(self.error_code)
+                        try:
+                            err_code_int = int(self.error_code)
+                        except Exception:
+                            err_code_int = self.error_code  # best effort
+                        msg = f"XCP negative response: {err_name} (0x{err_code_int:02X})"
+                        if svc:
+                            msg += f" on service {svc}"
+                        # Suppress noisy ERROR log if requested by caller context
+                        if is_suppress_xcp_error_log():
+                            self.logger.debug(
+                                msg,
+                                extra={
+                                    "event": "xcp_error_suppressed",
+                                    "service": svc,
+                                    "error_code": err_code_int,
+                                    "error_name": err_name,
+                                },
+                            )
+                        else:
+                            self.logger.error(
+                                msg,
+                                extra={
+                                    "event": "xcp_error",
+                                    "service": svc,
+                                    "error_code": err_code_int,
+                                    "error_name": err_name,
+                                },
+                            )
+                    except Exception:  # nosec B110 - logging fallback is intentional
+                        pass
                 except XcpTimeoutError:
                     is_connect = func.__name__ == "connect"
                     self.logger.warning(f"XcpTimeoutError -- Service: {func.__name__!r}")
@@ -405,9 +662,21 @@ class Executor(SingletonBase):
                     if handler.repeater.repeat():
                         continue
                     else:
-                        raise UnrecoverableError(
-                            f"Max. repetition count reached while trying to execute service {handler.func.__name__!r}."
-                        )
+                        msg = f"Max. repetition count reached while trying to execute service {handler.func.__name__!r}."
+                        # Try to append diagnostics from the transport
+                        try:
+                            if hasattr(handler, "_append_diag"):
+                                msg = handler._append_diag(msg)
+                        except Exception:  # nosec B110 - diagnostics fallback is intentional
+                            pass
+                        try:
+                            self.logger.error(
+                                "XCP unrecoverable",
+                                extra={"event": "xcp_unrecoverable", "service": getattr(inst.service, "name", None)},
+                            )
+                        except Exception:  # nosec B110 - logging fallback is intentional
+                            pass
+                        raise UnrecoverableError(msg)
         finally:
             # cleanup of class variables
             self.previous_error_code = None

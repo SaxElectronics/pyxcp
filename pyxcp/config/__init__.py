@@ -201,7 +201,7 @@ Three samples should only be used for relatively slow baudrates""",
     ).tag(config=True)
     driver_mode = Bool(default_value=None, allow_none=True, help="Silent or normal.").tag(config=True)
     single_handle = Bool(
-        default_value=None,
+        default_value=True,
         allow_none=True,
         help="""Use one Kvaser CANLIB bus handle for both reading and writing.
 This can be set if reading and/or writing is done from one thread. """,
@@ -490,6 +490,46 @@ If set, the `app_name` does not have to be previously defined in
     )
 
 
+class CanCustom(Configurable, CanBase):
+    """Generic custom CAN interface.
+
+    Enables the common base params (bitrate, fd, data_bitrate, poll_interval,
+    receive_own_messages, timing) so any python-can backend registered via the
+    entry-point plugin system can be used without a dedicated pyxcp config class.
+
+    Additional, driver-specific keyword arguments that are not part of the base
+    set can be passed via ``extra_params``:
+
+    .. code:: python
+
+       # pyxcp_conf.py
+       c.Transport.Can.interface = "myinterface"
+       c.Transport.Can.channel   = "can0"
+       c.Transport.Can.bitrate   = 500_000
+       c.CanCustom.extra_params  = {"some_driver_option": True, "rx_queue_size": 128}
+
+    All entries in ``extra_params`` are forwarded verbatim to ``can.Bus()``.
+    """
+
+    interface_name = "custom"
+
+    # Allow usage of the basic options from CanBase for custom backends
+    has_fd = True
+    has_data_bitrate = True
+    has_poll_interval = True
+    has_receive_own_messages = True
+    has_timing = True
+
+    extra_params = Dict(
+        key_trait=Unicode(),
+        default_value={},
+        help=(
+            "Extra keyword arguments forwarded verbatim to can.Bus() for third-party interfaces. "
+            "Example: c.CanCustom.extra_params = {'rx_queue_size': 128, 'some_flag': True}"
+        ),
+    ).tag(config=True)
+
+
 class Virtual(Configurable, CanBase):
     """ """
 
@@ -542,14 +582,18 @@ CAN_INTERFACE_MAP = {
     "usb2can": Usb2Can,
     "vector": Vector,
     "virtual": Virtual,
+    "custom": CanCustom,
 }
 
 
 class Can(Configurable):
-    VALID_INTERFACES = can.interfaces.VALID_INTERFACES
+    VALID_INTERFACES = set(can.interfaces.VALID_INTERFACES)
+    VALID_INTERFACES.add("custom")
 
-    interface = Enum(
-        values=VALID_INTERFACES, default_value=None, allow_none=True, help="CAN interface supported by python-can"
+    interface = Unicode(
+        default_value=None,
+        allow_none=True,
+        help="CAN interface supported by python-can (or any third-party interface registered via python-can's entry-point plugin system)",
     ).tag(config=True)
     channel = Any(
         default_value=None, allow_none=True, help="Channel identification. Expected type and value is backend dependent."
@@ -570,6 +614,7 @@ class Can(Configurable):
     daq_identifier = List(trait=Integer(), default_value=[], allow_none=True, help="One CAN identifier per DAQ-list.").tag(
         config=True
     )
+    pid_off = Bool(False, help="Transmit DTOs without identification field").tag(config=True)
     bitrate = Integer(250000, help="CAN bitrate in bits/s (arbitration phase, if CAN FD).").tag(config=True)
     receive_own_messages = Bool(False, help="Enable self-reception of sent messages.").tag(config=True)
     poll_interval = Float(default_value=None, allow_none=True, help="Poll interval in seconds when reading messages.").tag(
@@ -605,6 +650,7 @@ timing-related parameters.
     classes = List(
         [
             CanAlystii,
+            CanCustom,
             CanTact,
             Etas,
             Gs_Usb,
@@ -634,12 +680,23 @@ timing-related parameters.
         super().__init__(**kws)
 
         if self.parent.layer == "CAN":
-            if self.interface is None or self.interface not in self.VALID_INTERFACES:
-                raise TraitError(
-                    f"CAN interface must be one of {sorted(list(self.VALID_INTERFACES))} not the"
-                    " {type(self.interface).__name__} {self.interface}."
-                )
+            if self.interface is None:
+                raise TraitError("CAN interface must be specified (e.g. c.Transport.Can.interface = 'kvaser').")
+            # Accept known pyxcp interfaces, known python-can interfaces, and any third-party
+            # interface registered via python-can's entry-point plugin system.
+            if self.interface not in self.VALID_INTERFACES:
+                try:
+                    from can.interface import _get_class_for_interface
+
+                    _get_class_for_interface(self.interface)
+                except Exception:
+                    raise TraitError(
+                        f"CAN interface {self.interface!r} is not known to pyxcp or python-can. "
+                        f"Built-in choices: {sorted(self.VALID_INTERFACES)}. "
+                        f"Third-party interfaces must be installed as python-can entry-point plugins."
+                    )
         self.canalystii = CanAlystii(config=self.config, parent=self)
+        self.cancustom = CanCustom(config=self.config, parent=self)
         self.cantact = CanTact(config=self.config, parent=self)
         self.etas = Etas(config=self.config, parent=self)
         self.gs_usb = Gs_Usb(config=self.config, parent=self)
@@ -674,6 +731,18 @@ class Eth(Configurable):
     tcp_nodelay = Bool(False, help="*** Expert option *** -- Disable Nagle's algorithm if `True`.").tag(config=True)
     bind_to_address = Unicode(default_value=None, allow_none=True, help="Bind to specific local address.").tag(config=True)
     bind_to_port = Integer(default_value=None, allow_none=True, help="Bind to specific local port.").tag(config=True)
+    ptp_timestamping = Bool(False, help="Enable IEEE 1588/PTP hardware timestamping.").tag(config=True)
+    iocp_receive_queue_depth = Integer(
+        default_value=64,
+        help=("Depth of the receive queue for the IOCP-based Ethernet I/O backend (Windows only)."),
+    ).tag(config=True)
+    iocp_buffer_size = Integer(
+        default_value=None,
+        allow_none=True,
+        help=(
+            "Size of one receive buffer for the IOCP-based Ethernet I/O backend (Windows only); if `None`, 1472 (IPv4) or 1452 (IPv6) are chosen."
+        ),
+    ).tag(config=True)
 
 
 class SxI(Configurable):
@@ -747,7 +816,7 @@ class Usb(Configurable):
             "HEADER_LEN_FILL_WORD",
         ],
         default_value="HEADER_LEN_CTR_WORD",
-        help="",
+        help="USB header format.",
     ).tag(config=True)
     in_ep_number = Integer(1, help="Ingoing USB reply endpoint number (IN-EP for RES/ERR, DAQ, and EV/SERV).").tag(config=True)
     in_ep_transfer_type = Enum(
@@ -798,11 +867,10 @@ class Transport(Configurable):
         allow_none=True,
         help="Choose one of the supported XCP transport layers.",
     ).tag(config=True)
-    create_daq_timestamps = Bool(False, help="Record time of frame reception or set timestamp to 0.").tag(config=True)
+    create_daq_timestamps = Bool(True, help="Record time of frame reception or set timestamp to 0.").tag(config=True)
     timeout = Float(
         2.0,
-        help="""raise `XcpTimeoutError` after `timeout` seconds
-if there is no response to a command.""",
+        help="""raise `XcpTimeoutError` after `timeout` seconds if there is no response to a command.""",
     ).tag(config=True)
     alignment = Enum(values=[1, 2, 4, 8], default_value=1).tag(config=True)
 
@@ -819,6 +887,69 @@ if there is no response to a command.""",
         self.usb = Usb(config=self.config, parent=self)
 
 
+class CustomArgs(Configurable):
+    """Class to handle custom command-line arguments."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._custom_args = {}
+
+    def add_argument(self, short_opt, long_opt="", dest="", help="", type=None, default=None, action=None):
+        """Add a custom argument dynamically.
+
+        This mimics the argparse.ArgumentParser.add_argument method.
+        """
+        if not dest and long_opt:
+            dest = long_opt.lstrip("-").replace("-", "_")
+
+        # Store the argument definition
+        self._custom_args[dest] = {
+            "short_opt": short_opt,
+            "long_opt": long_opt,
+            "help": help,
+            "type": type,
+            "default": default,
+            "action": action,
+            "value": default,
+        }
+
+        # Dynamically add a trait for this argument
+        trait_type = Any()
+
+        if type == bool or action == "store_true" or action == "store_false":
+            trait_type = Bool(default)
+        elif type == int:
+            trait_type = Integer(default)
+        elif type == float:
+            trait_type = Float(default)
+        elif type == str:
+            trait_type = Unicode(default)
+
+        # Add the trait to this instance
+        self.add_trait(dest, trait_type)
+        setattr(self, dest, default)
+
+    def update_from_options(self, options):
+        """Update trait values from parsed options."""
+        for option in options:
+            if option.dest and option.dest in self._custom_args:
+                if option.default is not None:
+                    setattr(self, option.dest, option.default)
+                    self._custom_args[option.dest]["value"] = option.default
+
+    def get_args(self):
+        """Return an object with all custom arguments as attributes."""
+
+        class Args:
+            pass
+
+        args = Args()
+        for name, arg_def in self._custom_args.items():
+            setattr(args, name, arg_def["value"])
+
+        return args
+
+
 class General(Configurable):
     """ """
 
@@ -827,14 +958,27 @@ class General(Configurable):
     connect_retries = Integer(help="Number of CONNECT retries (None for infinite retries).", allow_none=True, default_value=3).tag(
         config=True
     )
+    max_retries = Integer(
+        help="Maximum retry count for all XCP commands (-1 for infinite retries per XCP spec, 0 = no retries, >=1 = max attempts).",
+        allow_none=False,
+        default_value=-1,
+    ).tag(config=True)
+    # Structured diagnostics dump options
+    diagnostics_on_failure = Bool(True, help="Append a structured diagnostics dump to timeout errors.").tag(config=True)
+    diagnostics_last_pdus = Integer(20, help="How many recent PDUs to include in diagnostics dump.").tag(config=True)
     seed_n_key_dll = Unicode("", allow_none=False, help="Dynamic library used for slave resource unlocking.").tag(config=True)
     seed_n_key_dll_same_bit_width = Bool(False, help="").tag(config=True)
+    custom_dll_loader = Unicode(allow_none=True, default_value=None, help="Use an custom seed and key DLL loader.").tag(config=True)
     seed_n_key_function = Callable(
         default_value=None,
         allow_none=True,
         help="""Python function used for slave resource unlocking.
 Could be used if seed-and-key algorithm is known instead of `seed_n_key_dll`.""",
     ).tag(config=True)
+    checksum_dll = Unicode("", allow_none=False, help="Dynamic library used for user-defined checksum calculation.").tag(
+        config=True
+    )
+    checksum_dll_same_bit_width = Bool(False, help="Assume checksum DLL has same bit width as Python interpreter.").tag(config=True)
     stim_support = Bool(False, help="").tag(config=True)
 
 
@@ -866,9 +1010,7 @@ class ProfileCreate(Application):
 class ProfileConvert(Application):
     description = "\nConvert legacy configuration file (.json/.toml) to new Python based format."
 
-    config_file = Unicode(help="Name of legacy config file (.json/.toml).", default_value=None, allow_none=False).tag(
-        config=True
-    )  # default_value="pyxcp_conf.py",
+    config_file = Unicode(help="Name of legacy config file (.json/.toml).", default_value="", allow_none=False).tag(config=True)
 
     dest_file = Unicode(default_value=None, allow_none=True, help="destination file name").tag(config=True)
 
@@ -880,7 +1022,17 @@ class ProfileConvert(Application):
         )
     )
 
+    def parse_command_line(self, argv=None):
+        """Parse command line with support for positional arguments."""
+        super().parse_command_line(argv)
+        # If config_file not set via -c flag, check extra_args
+        if not self.config_file and self.extra_args:
+            self.config_file = self.extra_args[0]
+
     def start(self):
+        if not self.config_file:
+            self.log.error("No config file specified. Use: xcp-profile convert <file> -o <output>")
+            self.exit(1)
         pyxcp = self.parent.parent
         pyxcp._read_configuration(self.config_file, emit_warning=False)
         if self.dest_file:
@@ -893,6 +1045,7 @@ class ProfileConvert(Application):
                 pyxcp.generate_config_file(out_file)
         else:
             pyxcp.generate_config_file(sys.stdout)
+        self.exit(0)
 
 
 class ProfileApp(Application):
@@ -918,7 +1071,17 @@ class PyXCP(Application):
     description = "pyXCP application"
     config_file = Unicode(default_value="pyxcp_conf.py", help="base name of config file").tag(config=True)
 
-    classes = List([General, Transport])
+    # Add callout function support
+    callout = Callable(default_value=None, allow_none=True, help="Callback function to be called with master and args").tag(
+        config=True
+    )
+
+    # Logging options
+    structured_logging = Bool(False, help="Emit one-line JSON logs instead of rich text.").tag(config=True)
+    # Use log_output_format to avoid clashing with traitlets.Application.log_format (a %-style template)
+    log_output_format = Enum(values=["rich", "json"], default_value="rich", help="Select logging output format.").tag(config=True)
+
+    classes = List([General, Transport, CustomArgs])
 
     subcommands = dict(
         profile=(
@@ -934,34 +1097,87 @@ class PyXCP(Application):
             self.subapp.start()
             exit(2)
         else:
-            has_handlers = logging.getLogger().hasHandlers()
-            if has_handlers:
-                self.log = logging.getLogger()
-                self._read_configuration(self.config_file)
-            else:
-                self._read_configuration(self.config_file)
-                self._setup_logger()
+            # Always read configuration and then set up our logger explicitly to avoid
+            # traitlets.Application default logging using an incompatible 'log_format'.
+            self._read_configuration(self.config_file)
+            try:
+                # Ensure base Application.log_format is a valid %-style template
+                # (Users might set c.PyXCP.log_format = "json" which clashes with traitlets behavior.)
+                self.log_format = "%(message)s"  # type: ignore[assignment]
+            except Exception:  # nosec B110 - intentional fallback (legacy config)
+                pass
+            self._setup_logger()
         self.log.debug(f"pyxcp version: {self.version}")
 
     def _setup_logger(self):
         from pyxcp.types import Command
 
         # Remove any handlers installed by `traitlets`.
-        for hdl in self.log.handlers:
+        for hdl in list(self.log.handlers):
             self.log.removeHandler(hdl)
 
-        # formatter = logging.Formatter(fmt=self.log_format, datefmt=self.log_datefmt)
+        # Decide formatter/handler based on config
+        use_json = False
+        try:
+            # Prefer explicit log_output_format; fallback to structured_logging for compatibility
+            use_json = getattr(self, "log_output_format", "rich") == "json" or getattr(self, "structured_logging", False)
+            # Backward-compat: if someone set PyXCP.log_format="json" in config, honor it here too
+            if not use_json:
+                lf = getattr(self, "log_format", None)
+                if isinstance(lf, str) and lf.lower() == "json":
+                    use_json = True
+        except Exception:
+            use_json = False
 
-        keywords = list(Command.__members__.keys()) + ["ARGS", "KWS"]  # Syntax highlight XCP commands and other stuff.
-        rich_handler = RichHandler(
-            rich_tracebacks=True,
-            tracebacks_show_locals=True,
-            log_time_format=self.log_datefmt,
-            level=self.log_level,
-            keywords=keywords,
-        )
-        # rich_handler.setFormatter(formatter)
-        self.log.addHandler(rich_handler)
+        if use_json:
+
+            class JSONFormatter(logging.Formatter):
+                def format(self, record: logging.LogRecord) -> str:
+                    # Build a minimal structured payload
+                    payload = {
+                        "time": self.formatTime(record, self.datefmt),
+                        "level": record.levelname,
+                        "logger": record.name,
+                        "message": record.getMessage(),
+                    }
+                    # Include extras if present
+                    for key in ("transport", "host", "port", "protocol", "event", "command"):
+                        if hasattr(record, key):
+                            payload[key] = getattr(record, key)
+                    # Exceptions
+                    if record.exc_info:
+                        payload["exc_type"] = record.exc_info[0].__name__ if record.exc_info[0] else None
+                        payload["exc_text"] = self.formatException(record.exc_info)
+                    try:
+                        import json as _json
+
+                        return _json.dumps(payload, ensure_ascii=False)
+                    except Exception:
+                        return f"{payload}"
+
+            handler = logging.StreamHandler()
+            formatter = JSONFormatter(datefmt=self.log_datefmt)
+            handler.setFormatter(formatter)
+            handler.setLevel(self.log_level)
+            self.log.addHandler(handler)
+        else:
+            keywords = list(Command.__members__.keys()) + ["ARGS", "KWS"]  # Syntax highlight XCP commands and other stuff.
+            rich_handler = RichHandler(
+                rich_tracebacks=True,
+                tracebacks_show_locals=True,
+                log_time_format=self.log_datefmt,
+                level=self.log_level,
+                keywords=keywords,
+            )
+            self.log.addHandler(rich_handler)
+
+        # Ensure the pyxcp logger hierarchy inherits the configured level and has a handler
+        # so transport-layer debug output is emitted when requested via CLI (-l/--log-level).
+        pyxcp_logger = logging.getLogger("pyxcp")
+        pyxcp_logger.setLevel(self.log_level)
+        if not pyxcp_logger.handlers or all(isinstance(h, logging.NullHandler) for h in pyxcp_logger.handlers):
+            for handler in self.log.handlers:
+                pyxcp_logger.addHandler(handler)
 
     def initialize(self, argv=None):
         from pyxcp import __version__ as pyxcp_version
@@ -974,13 +1190,18 @@ class PyXCP(Application):
         self.read_configuration_file(file_name, emit_warning)
         self.general = General(config=self.config, parent=self)
         self.transport = Transport(parent=self)
+        self.custom_args = CustomArgs(config=self.config, parent=self)
 
     def read_configuration_file(self, file_name: str, emit_warning: bool = True):
         self.legacy_config: bool = False
 
-        pth = Path(file_name)
-        if not pth.exists():
-            raise FileNotFoundError(f"Configuration file {file_name!r} does not exist.")
+        # Try to find config file if relative path given
+        pth = self._find_config_file(file_name)
+        if pth is None:
+            raise FileNotFoundError(
+                f"Configuration file {file_name!r} does not exist. "
+                f"Searched in: CWD, script directory, ~/.pyxcp/, and PYXCP_CONFIG env var."
+            )
         suffix = pth.suffix.lower()
         if suffix == ".py":
             self.load_config_file(pth)
@@ -1011,6 +1232,56 @@ class PyXCP(Application):
     def _default_value(self):
         return logging.INFO  # traitlets default is logging.WARN
 
+    def _find_config_file(self, file_name: str) -> Path | None:
+        """Search for configuration file in multiple locations.
+
+        Search order:
+        1. PYXCP_CONFIG environment variable (absolute path)
+        2. Given path (absolute or relative to CWD)
+        3. Script directory
+        4. User home ~/.pyxcp/
+
+        Args:
+            file_name: Config file name or path
+
+        Returns:
+            Path object if found, None otherwise
+        """
+        import os
+        import sys
+
+        # 1. Environment variable override
+        env_config = os.getenv("PYXCP_CONFIG")
+        if env_config:
+            env_path = Path(env_config)
+            if env_path.exists():
+                return env_path
+            # If env var set but file doesn't exist, log warning but continue search
+            self.log.warning(f"PYXCP_CONFIG points to non-existent file: {env_config}")
+
+        # 2. Direct path if absolute
+        direct_path = Path(file_name)
+        if direct_path.is_absolute():
+            return direct_path if direct_path.exists() else None
+
+        # 3. User home ~/.pyxcp/ (preferred over packaged examples)
+        home_path = Path.home() / ".pyxcp" / file_name
+        if home_path.exists():
+            return home_path
+
+        # 4. Relative to current working directory
+        if direct_path.exists():
+            return direct_path.resolve()
+
+        # 5. Script directory (where the calling script is located)
+        if sys.argv and sys.argv[0]:
+            script_dir = Path(sys.argv[0]).parent.resolve()
+            script_path = script_dir / file_name
+            if script_path.exists():
+                return script_path
+
+        return None
+
     aliases = Dict(  # type:ignore[assignment]
         dict(
             c="PyXCP.config_file",  # Application
@@ -1019,7 +1290,7 @@ class PyXCP(Application):
         )
     )
 
-    def _iterate_config_class(self, klass, class_names: typing.List[str], config, out_file: io.IOBase = sys.stdout) -> None:
+    def _iterate_config_class(self, klass, class_names: list[str], config, out_file: io.IOBase = sys.stdout) -> None:
         sub_classes = []
         class_path = ".".join(class_names)
         print(
@@ -1072,10 +1343,10 @@ class PyXCP(Application):
             )
 
 
-application: typing.Optional[PyXCP] = None
+application: PyXCP | None = None
 
 
-def create_application(options: typing.Optional[typing.List[typing.Any]] = None) -> PyXCP:
+def create_application(options: list[typing.Any] | None = None, callout=None) -> PyXCP:
     global application
     if options is None:
         options = []
@@ -1084,19 +1355,124 @@ def create_application(options: typing.Optional[typing.List[typing.Any]] = None)
     application = PyXCP()
     application.initialize(sys.argv)
     application.start()
+
+    # Set callout function if provided
+    if callout is not None:
+        application.callout = callout
+
+    # Process custom arguments if provided
+    if options and hasattr(application, "custom_args"):
+        application.custom_args.update_from_options(options)
+
     return application
 
 
-def get_application(options: typing.Optional[typing.List[typing.Any]] = None) -> PyXCP:
+def get_application(options: list[typing.Any] | None = None, callout=None) -> PyXCP:
+    """Get or create the global PyXCP application instance.
+
+    Args:
+        options: Command line options (optional)
+        callout: Custom callout function (optional)
+
+    Returns:
+        PyXCP application instance
+
+    Note:
+        This function creates a global singleton application instance.
+        If no configuration file is found, it will raise FileNotFoundError.
+        For programmatic usage without config file, use create_application_from_config().
+    """
     if options is None:
         options = []
     global application
     if application is None:
-        application = create_application(options)
+        application = create_application(options, callout)
     return application
 
 
-def reset_application() -> None:
+def create_application_from_config(
+    config_dict: dict[str, typing.Any] | None = None,
+    log_level: int = logging.INFO,
+) -> PyXCP:
+    """Create a PyXCP application programmatically without config file.
+
+    This is useful when using pyxcp as a library where you want to configure
+    everything in code rather than via configuration files.
+
+    Args:
+        config_dict: Configuration dictionary (optional). If None, uses defaults.
+        log_level: Logging level (default: INFO)
+
+    Returns:
+        Configured PyXCP application instance
+
+    Example:
+        >>> from pyxcp.config import create_application_from_config
+        >>> config = {
+        ...     "Transport": {
+        ...         "CAN": {
+        ...             "device": "socketcan",
+        ...             "channel": "can0",
+        ...             "bitrate": 500000
+        ...         }
+        ...     }
+        ... }
+        >>> app = create_application_from_config(config)
+        >>> app.general.loglevel = "DEBUG"
+
+    Note:
+        This does NOT set the global application instance. Use set_application()
+        if you want to make this the global instance.
+    """
+    if config_dict is None:
+        config_dict = {}
+
+    # Create application with minimal initialization
+    app = PyXCP()
+    app.log_level = log_level
+
+    # Initialize logging manually (skip config file)
+    app._setup_logger()
+
+    # Initialize components first
+    app.general = General(config=app.config, parent=app)
+    app.transport = Transport(parent=app)
+    app.custom_args = CustomArgs(config=app.config, parent=app)
+
+    # Apply config_dict to attributes after components are created
+    if config_dict:
+        # Apply transport config
+        if "Transport" in config_dict:
+            transport_cfg = config_dict["Transport"]
+            if "CAN" in transport_cfg:
+                for key, value in transport_cfg["CAN"].items():
+                    setattr(app.transport.can, key, value)
+            if "Eth" in transport_cfg:
+                for key, value in transport_cfg["Eth"].items():
+                    setattr(app.transport.eth, key, value)
+            if "SxI" in transport_cfg:
+                for key, value in transport_cfg["SxI"].items():
+                    setattr(app.transport.sxi, key, value)
+
+        # Apply general config
+        if "General" in config_dict:
+            for key, value in config_dict["General"].items():
+                setattr(app.general, key, value)
+
+    return app
+
+
+def set_application(app: PyXCP) -> None:
+    """Set the global PyXCP application instance.
+
+    Args:
+        app: PyXCP application instance to set as global
+    """
     global application
-    del application
+    application = app
+
+
+def reset_application() -> None:
+    """Reset the global PyXCP application instance."""
+    global application
     application = None

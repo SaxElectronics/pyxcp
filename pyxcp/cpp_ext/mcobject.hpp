@@ -192,14 +192,14 @@ class McObject {
     std::string dumps() const noexcept {
         std::stringstream ss;
 
-        ss << to_binary(m_name);
+        ss << to_binary_str(m_name);
         ss << to_binary(m_address);
         ss << to_binary(m_ext);
         ss << to_binary(m_length);
-        ss << to_binary(m_data_type);
+        ss << to_binary_str(m_data_type);
         ss << to_binary(m_type_index);
 
-        std::size_t ccount = m_components.size();
+        std::uint64_t ccount = static_cast<std::uint64_t>(m_components.size());
         ss << to_binary(ccount);
         for (const auto& obj : m_components) {
             ss << obj.dumps();
@@ -236,9 +236,11 @@ std::string to_string(const McObject& obj) {
 
 std::string mc_components_to_string(const std::vector<McObject>& components) {
     std::stringstream ss;
-
-    for (const auto& obj : components) {
-        ss << to_string(obj) << ",\n ";
+    for (std::size_t i = 0; i < components.size(); ++i) {
+        ss << to_string(components[i]);
+        if (i + 1 < components.size()) {
+            ss << ", ";
+        }
     }
     return ss.str();
 }

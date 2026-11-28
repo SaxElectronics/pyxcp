@@ -1,6 +1,9 @@
-
 #ifndef RECORDER_WRITER_HPP
 #define RECORDER_WRITER_HPP
+
+#include <cstddef>
+#include <limits>
+#include <stdexcept>
 
 constexpr std::uint64_t MASK32 = (1ULL << 32) - 1;
 
@@ -44,7 +47,15 @@ class XcpLogFileWriter {
         m_metadata             = metadata;
 
         if (!metadata.empty()) {
-            m_offset += std::size(metadata);
+        #if 0
+            std::size_t required_size = m_offset + std::size(metadata) + sizeof(std::size_t);
+            if (required_size > m_hard_limit) {
+                m_hard_limit = required_size + megabytes(1);
+                resize(m_hard_limit);
+            }
+            m_offset = required_size;
+            #endif
+             m_offset += std::size(metadata);
             write_metadata();
         }
         start_thread();
@@ -78,6 +89,16 @@ class XcpLogFileWriter {
             write_header(
                 detail::VERSION, options, m_num_containers, m_record_count, m_total_size_compressed, m_total_size_uncompressed
             );
+            // Clear stale last-error state before checking unmap() success (Issue #269).
+            // errno is a global thread state that can be set by any syscall.
+            // On Windows, GetLastError() must also be cleared because mio uses it (not errno).
+            // Successful Windows API calls do not reset GetLastError(), so a stale non-zero
+            // value from a previous operation would otherwise cause a spurious error.
+#if defined(_WIN32)
+            SetLastError(0);
+#else
+            errno = 0;
+#endif
             m_mmap->unmap();
             ec = mio::detail::last_error();
             if (ec.value() != 0) {
@@ -99,11 +120,15 @@ class XcpLogFileWriter {
         }
     }
 
-    void add_frame(uint8_t category, uint16_t counter, std::uint64_t timestamp, uint16_t length, char const *data) {
+    void add_frame(uint8_t category, uint16_t counter, std::uint64_t timestamp, std::size_t length, char const *data) {
+        if (length > (std::numeric_limits<std::uint16_t>::max)()) {
+            throw std::length_error("XCP log frame payload exceeds the 16-bit length field");
+        }
+
         auto payload = new char[length];
 
         _fcopy(payload, data, length);
-        my_queue.put(std::make_tuple(category, counter, timestamp, length, payload));
+        my_queue.put(std::make_tuple(category, counter, timestamp, static_cast<std::uint16_t>(length), payload));
     }
 
    protected:
@@ -112,6 +137,16 @@ class XcpLogFileWriter {
         std::error_code ec;
 
         if (remap) {
+            // Clear stale last-error state before checking unmap() success (Issue #269).
+            // errno is a global thread state that can be set by any syscall.
+            // On Windows, GetLastError() must also be cleared because mio uses it (not errno).
+            // Successful Windows API calls do not reset GetLastError(), so a stale non-zero
+            // value from a previous operation would otherwise cause a spurious error.
+#if defined(_WIN32)
+            SetLastError(0);
+#else
+            errno = 0;
+#endif
             m_mmap->unmap();
             ec = mio::detail::last_error();
             if (ec.value() != 0) {
@@ -222,6 +257,9 @@ class XcpLogFileWriter {
 
     void write_metadata() {
         if (!m_metadata.empty()) {
+//            std::size_t metadata_length = m_metadata.size();
+//            write_bytes(detail::MAGIC_SIZE + detail::FILE_HEADER_SIZE, sizeof(std::size_t), reinterpret_cast<char const *>(&metadata_length));
+//            write_bytes(detail::MAGIC_SIZE + detail::FILE_HEADER_SIZE + sizeof(std::size_t), m_metadata.size(), m_metadata.c_str());
             write_bytes(detail::MAGIC_SIZE + detail::FILE_HEADER_SIZE, m_metadata.size(), m_metadata.c_str());
         }
     }

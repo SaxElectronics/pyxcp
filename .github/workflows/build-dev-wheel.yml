@@ -3,7 +3,8 @@ name: Build Dev Wheel
 on:
   push:
     branches:
-    - master  # Trigger when YOUR fork's master branch is updated
+    - master  # Trigger when the fork's master branch is updated
+    - rebase-on-upstream  # Regression-test branch (fork changes on top of upstream)
   workflow_dispatch:
     inputs:
       label:
@@ -14,6 +15,9 @@ on:
 jobs:
   build:
     runs-on: windows-latest
+
+    env:
+      LABEL: ${{ github.event.inputs.label || 'dev' }}
 
     steps:
     - name: Checkout source
@@ -31,8 +35,10 @@ jobs:
       shell: pwsh
       run: |
         $pyproject = Get-Content pyproject.toml
-        $newVersion = "0.22.30.${{ github.event.inputs.label }}"
-        $updated = $pyproject -replace 'version = ".*"', "version = `"$newVersion`""
+        # Take the upstream base version (first 'version = "x.y.z"' line) and add a local fork label.
+        $base = ($pyproject | Select-String -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+        $newVersion = "$base+fork.$env:LABEL"
+        $updated = $pyproject -replace '^version = ".*"', "version = `"$newVersion`""
         $updated | Set-Content pyproject.toml
         echo "PACKAGE_VERSION=$newVersion" >> $env:GITHUB_ENV
 
@@ -48,13 +54,13 @@ jobs:
     - name: Upload wheel artifact
       uses: actions/upload-artifact@v4
       with:
-        name: pyxcp-${{ github.event.inputs.label }}-wheel
+        name: pyxcp-${{ env.LABEL }}-${{ github.ref_name }}-wheel
         path: dist/${{ env.RELEASE_WHEEL_NAME }}
 
     - name: Update GitHub Release
       uses: softprops/action-gh-release@v2
       with:
-        tag_name: dev
+        tag_name: ${{ github.ref_name == 'master' && 'dev' || format('dev-{0}', github.ref_name) }}
         files: dist/${{ env.RELEASE_WHEEL_NAME }}
         prerelease: true
       env:

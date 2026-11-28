@@ -1,11 +1,10 @@
 #!/usr/bin/env python
-"""XCP Frame Recording Facility.
-"""
+"""XCP Frame Recording Facility."""
 
 from dataclasses import dataclass
 from typing import Union
 
-from pyxcp.types import FrameCategory
+from pyxcp.transport.base import FrameCategory
 
 
 try:
@@ -16,13 +15,10 @@ else:
     HAS_PANDAS = True
 
 from pyxcp.recorder.rekorder import DaqOnlinePolicy  # noqa: F401
-from pyxcp.recorder.rekorder import (
-    DaqRecorderPolicy,      # noqa: F401
-    Deserializer,           # noqa: F401
-    MeasurementParameters,  # noqa: F401
-    ValueHolder,            # noqa: F401
-)
-from pyxcp.recorder.rekorder import XcpLogFileDecoder as _XcpLogFileDecoder
+from pyxcp.recorder.rekorder import DaqRecorderPolicy  # noqa: F401
+from pyxcp.recorder.rekorder import Deserializer  # noqa: F401
+from pyxcp.utils import TimestampInfo  # noqa: F401
+from pyxcp.recorder.rekorder import MeasurementParameters, EventInfo, XcpLogFileDecoder  # noqa: F401
 from pyxcp.recorder.rekorder import _PyXcpLogFileReader, _PyXcpLogFileWriter, data_types
 
 
@@ -94,7 +90,7 @@ class XcpLogFileWriter:
         if not self._finalized:
             self.finalize()
 
-    def add_frame(self, category: FrameCategory, counter: int, timestamp: float, payload: Union[bytes, bytearray]):
+    def add_frame(self, category: FrameCategory, counter: int, timestamp: float, payload: bytes | bytearray):
         self._writer.add_frame(category, counter % (COUNTER_MAX + 1), timestamp, len(payload), payload)
 
     def finalize(self):

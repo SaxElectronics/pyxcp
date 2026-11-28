@@ -1,219 +1,219 @@
 #!/usr/bin/env python
-import selectors
 import socket
 import struct
 import threading
-from collections import deque
-from typing import Optional
 
-from pyxcp.transport.base import BaseTransport
-from pyxcp.utils import short_sleep
+from pyxcp.cpp_ext.cpp_ext import init_networking
+from pyxcp.transport.eth_backend import EthIoBackend, create_eth_backend
+from pyxcp.transport.transport_ext import EthProtocol, EthConfig, EthMulticastSender, EthReceiver, FramingError
 
+from pyxcp.transport.base import (
+    BaseTransport,
+    ChecksumType,
+    XcpFramingConfig,
+    XcpTransportLayerType,
+)
 
 DEFAULT_XCP_PORT = 5555
-RECV_SIZE = 8196
+DEFAULT_XCP_MULTICAST_PORT = 5557  # XCP 1.3: GET_DAQ_CLOCK_MULTICAST
+DEFAULT_XCP_DISCOVERY_PORT = 5556  # XCP Ethernet discovery (GET_SLAVE_ID*)
+DEFAULT_XCP_DISCOVERY_ADDRESS = "239.255.0.0"
 
-
-def socket_to_str(sock: socket.socket) -> str:
-    peer = sock.getpeername()
-    local = sock.getsockname()
-    AF = {
-        socket.AF_INET: "AF_INET",
-        socket.AF_INET6: "AF_INET6",
-    }
-    TYPE = {
-        socket.SOCK_DGRAM: "SOCK_DGRAM",
-        socket.SOCK_STREAM: "SOCK_STREAM",
-    }
-    family = AF.get(sock.family, "OTHER")
-    typ = TYPE.get(sock.type, "UNKNOWN")
-    res = f"XCPonEth - Connected to: {peer[0]}:{peer[1]}  local address: {local[0]}:{local[1]} [{family}][{typ}]"
-    return res
+DEFAULT_XCP_DISCOVERY_RESPONSE_ADDRESS = "239.255.2.1"
+DEFAULT_XCP_DISCOVERY_RESPONSE_PORT = 5556
 
 
 class Eth(BaseTransport):
-    """"""
+    """XCP on Ethernet (TCP/UDP) transport.
 
-    MAX_DATAGRAM_SIZE = 512
+    Handles XCP-level concerns (framing config, address parameters, PTP
+    trigger, GET_DAQ_CLOCK_MULTICAST). The actual byte-level network I/O
+    (connect / send / receive-loop) is delegated to an
+    :class:`~pyxcp.transport.eth_backend.EthIoBackend` implementation,
+    the platform's native asynchronous backend (IOCP on Windows, epoll on
+    Linux, or kqueue on macOS and FreeBSD).
+    """
+
+    MAX_DATAGRAM_SIZE = 65535
     HEADER = struct.Struct("<HH")
-    HEADER_SIZE = HEADER.size
 
-    def __init__(self, config=None, policy=None, transport_layer_interface: Optional[socket.socket] = None) -> None:
-        super().__init__(config, policy, transport_layer_interface)
+    def __init__(self, config=None, policy=None, transport_layer_interface: socket.socket | None = None) -> None:
         self.load_config(config)
-        self.host: str = self.config.host
-        self.port: int = self.config.port
-        self.protocol: int = self.config.protocol
-        self.ipv6: bool = self.config.ipv6
-        self.use_tcp_no_delay: bool = self.config.tcp_nodelay
+        framing_config = XcpFramingConfig(
+            transport_layer_type=XcpTransportLayerType.ETH,
+            header_len=2,
+            header_ctr=2,
+            header_fill=0,
+            tail_fill=False,
+            tail_cs=ChecksumType.NO_CHECKSUM,
+        )
+        super().__init__(config, framing_config, policy, transport_layer_interface)
+        eth_config = EthConfig()
+        eth_config.host = self.config.host
+        eth_config.port = self.config.port
+        eth_config.protocol = EthProtocol.UDP if self.config.protocol.upper() == "UDP" else EthProtocol.TCP
+        eth_config.ipv6 = self.config.ipv6
+        eth_config.use_tcp_no_delay = self.config.tcp_nodelay
+        eth_config.iocp_buffer_size = getattr(self.config, "iocp_buffer_size", None)
+        eth_config.iocp_receive_queue_depth = getattr(self.config, "iocp_receive_queue_depth", None)
+        eth_config.ptp_timestamping = self.config.ptp_timestamping
         address_to_bind: str = self.config.bind_to_address
         bind_to_port: int = self.config.bind_to_port
-        self._local_address = (address_to_bind, bind_to_port) if address_to_bind else None
-        if self.ipv6 and not socket.has_ipv6:
-            msg = "XCPonEth - IPv6 not supported by your platform."
-            self.logger.critical(msg)
-            raise RuntimeError(msg)
-        else:
-            address_family = socket.AF_INET6 if self.ipv6 else socket.AF_INET
-        proto = socket.SOCK_STREAM if self.protocol == "TCP" else socket.SOCK_DGRAM
-        if self.host.lower() == "localhost":
-            self.host = "::1" if self.ipv6 else "localhost"
+        eth_config.bind_to = (address_to_bind, bind_to_port) if address_to_bind else None
 
-        try:
-            addrinfo = socket.getaddrinfo(self.host, self.port, address_family, proto)
-            (
-                self.address_family,
-                self.socktype,
-                self.proto,
-                self.canonname,
-                self.sockaddr,
-            ) = addrinfo[0]
-        except BaseException as ex:  # noqa: B036
-            msg = f"XCPonEth - Failed to resolve address {self.host}:{self.port}"
-            self.logger.critical(msg)
-            raise Exception(msg) from ex
-        self.status: int = 0
-        self.sock = socket.socket(self.address_family, self.socktype, self.proto)
-        self.selector = selectors.DefaultSelector()
-        self.selector.register(self.sock, selectors.EVENT_READ)
-        self.use_tcp = self.protocol == "TCP"
-        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        if self.use_tcp and self.use_tcp_no_delay:
-            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        if hasattr(socket, "SO_REUSEPORT"):
-            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-        self.sock.settimeout(0.5)
-        if self._local_address:
-            try:
-                self.sock.bind(self._local_address)
-            except BaseException as ex:  # noqa: B036
-                msg = f"XCPonEth - Failed to bind socket to given address {self._local_address}"
-                self.logger.critical(msg)
-                raise Exception(msg) from ex
-        self._packet_listener = threading.Thread(
-            target=self._packet_listen,
-            args=(),
-            kwargs={},
+        init_networking()
+        self._multicast_sender = EthMulticastSender()
+
+        self._backend: EthIoBackend = create_eth_backend(None, self)
+        self._backend.setup(eth_config)
+
+        self._eth_receiver = EthReceiver(
+            proto=eth_config.protocol,
+            dispatch_handler=self.process_response,
+            error_handler=self.on_framing_error,
+            max_payload_size=Eth.MAX_DATAGRAM_SIZE,
         )
-        self._packets = deque()
 
     def connect(self) -> None:
         if self.status == 0:
-            self.sock.connect(self.sockaddr)
-            self.logger.info(socket_to_str(self.sock))
+            self._backend.connect()
             self.start_listener()
-            self.status = 1  # connected
 
     def start_listener(self) -> None:
         super().start_listener()
-        if self._packet_listener.is_alive():
-            self._packet_listener.join()
-        self._packet_listener = threading.Thread(target=self._packet_listen)
-        self._packet_listener.start()
+        self._backend.start_listening()
+
+    def listen(self) -> None:
+        self._backend.listen()
 
     def close(self) -> None:
         """Close the transport-layer connection and event-loop."""
         self.finish_listener()
-        if self.listener.is_alive():
-            self.listener.join()
-        if self._packet_listener.is_alive():
-            self._packet_listener.join()
-        self.close_connection()
-
-    def _packet_listen(self) -> None:
-        use_tcp: bool = self.use_tcp
-        EVENT_READ = selectors.EVENT_READ
-        close_event_set = self.closeEvent.is_set
-        socket_fileno = self.sock.fileno
-        select = self.selector.select
-        _packets = self._packets
-        if use_tcp:
-            sock_recv = self.sock.recv
-        else:
-            sock_recv = self.sock.recvfrom
-        while True:
-            try:
-                if close_event_set() or socket_fileno() == -1:
-                    return
-                sel = select(0.02)
-                for _, events in sel:
-                    if events & EVENT_READ:
-                        recv_timestamp = self.timestamp.value
-                        if use_tcp:
-                            response = sock_recv(RECV_SIZE)
-                            if not response:
-                                self.sock.close()
-                                self.status = 0
-                                break
-                            else:
-                                _packets.append((response, recv_timestamp))
-                        else:
-                            response, _ = sock_recv(Eth.MAX_DATAGRAM_SIZE)
-                            if not response:
-                                self.sock.close()
-                                self.status = 0
-                                break
-                            else:
-                                _packets.append((response, recv_timestamp))
-            except BaseException:  # noqa: B036
-                self.status = 0  # disconnected
-                break
-
-    def listen(self) -> None:
-        HEADER_UNPACK_FROM = self.HEADER.unpack_from
-        HEADER_SIZE = self.HEADER_SIZE
-        process_response = self.process_response
-        popleft = self._packets.popleft
-        close_event_set = self.closeEvent.is_set
-        socket_fileno = self.sock.fileno
-        _packets = self._packets
-        length: Optional[int] = None
-        counter: int = 0
-        data: bytearray = bytearray(b"")
-        while True:
-            if close_event_set() or socket_fileno() == -1:
-                return
-            count: int = len(_packets)
-            if not count:
-                short_sleep()
-                continue
-            for _ in range(count):
-                bts, timestamp = popleft()
-                data += bts
-                current_size: int = len(data)
-                current_position: int = 0
-                while True:
-                    if length is None:
-                        if current_size >= HEADER_SIZE:
-                            length, counter = HEADER_UNPACK_FROM(data, current_position)
-                            current_position += HEADER_SIZE
-                            current_size -= HEADER_SIZE
-                        else:
-                            data = data[current_position:]
-                            break
-                    else:
-                        if current_size >= length:
-                            response = data[current_position : current_position + length]
-                            process_response(response, length, counter, timestamp)
-                            current_size -= length
-                            current_position += length
-                            length = None
-                        else:
-                            data = data[current_position:]
-                            break
+        listener = getattr(self, "listener", None)
+        if listener is not None and listener.is_alive() and listener is not threading.current_thread():
+            listener.join(timeout=0.5)
+        backend = getattr(self, "_backend", None)
+        try:
+            if backend is not None:
+                backend.stop_listening()
+        finally:
+            self.close_connection()
 
     def send(self, frame) -> None:
         self.pre_send_timestamp = self.timestamp.value
-        self.sock.send(frame)
+        self._backend.send(frame)
         self.post_send_timestamp = self.timestamp.value
 
     def close_connection(self) -> None:
-        if not self.invalidSocket:
-            # Seems to be problematic /w IPv6
-            # if self.status == 1:
-            #     self.sock.shutdown(socket.SHUT_RDWR)
-            self.sock.close()
+        backend = getattr(self, "_backend", None)
+        try:
+            if backend is not None:
+                backend.close_connection()
+        finally:
+            if getattr(self, "_multicast_sender", None) is not None and self._multicast_sender.enabled:
+                self.disable_multicast()
+
+    @property
+    def status(self) -> int:
+        return self._backend.status
+
+    @status.setter
+    def status(self, value: int) -> None:
+        self._backend.status = value
 
     @property
     def invalidSocket(self) -> bool:
-        return not hasattr(self, "sock") or self.sock.fileno() == -1
+        return self._backend.invalid_socket
+
+    @property
+    def sock(self) -> socket.socket | None:
+        """Underlying Python socket of the active backend, if any.
+
+        ``None`` for backends that are not based on a plain Python socket.
+        Exposed for diagnostics/advanced use"""
+        return self._backend.sock
+
+    @sock.setter
+    def sock(self, value: socket.socket | None) -> None:
+        self._backend.sock = value
+
+    def on_framing_error(self, error: FramingError, offset: int) -> None:
+        self.logger.error(f"Ethernet framing error: {error!s} at offset {offset}")
+
+    # =========================================================================
+    # XCP 1.5: GET_DAQ_CLOCK_MULTICAST Support
+    # =========================================================================
+
+    @staticmethod
+    def cluster_id_to_multicast_address(cluster_id: int) -> str:
+        """
+        Convert CLUSTER_AFFILIATION to IPv4 multicast address.
+
+        XCP 1.5 Spec: IPv4-Multicast-Addr = 239.255.HIGH_BYTE.LOW_BYTE
+
+        Args:
+            cluster_id: 16-bit cluster identifier (Intel byte order)
+
+        Returns:
+            IPv4 multicast address (e.g., "239.255.0.1" for cluster_id=0x0001)
+        """
+        return EthMulticastSender.address(cluster_id)
+
+    def enable_multicast(self, cluster_id: int = 0x0001) -> None:
+        """
+        Enable UDP multicast for GET_DAQ_CLOCK_MULTICAST.
+
+        Creates a separate UDP socket for sending multicast commands.
+        Responses (EV_TIME_SYNC events) come back on the regular connection.
+        The XCP cluster-address mapping is IPv4, independently of the main
+        transport's address family.
+
+        Args:
+            cluster_id: CLUSTER_AFFILIATION parameter (default: 0x0001 → 239.255.0.1)
+        """
+        address = self.cluster_id_to_multicast_address(cluster_id)
+        if self._multicast_sender.enabled:
+            self.logger.warning("Multicast already enabled")
+            return
+
+        if self.config.protocol.upper() != "UDP":
+            self.logger.warning("GET_DAQ_CLOCK_MULTICAST requires UDP protocol (current: TCP)")
+            # Still create the socket - it might work for mixed mode slaves
+
+        self._multicast_sender.enable()
+        self.logger.info(f"Multicast enabled: cluster_id={cluster_id:#06x} -> {address}:{DEFAULT_XCP_MULTICAST_PORT}")
+
+    def disable_multicast(self) -> None:
+        """Disable multicast and close the multicast socket."""
+        self._multicast_sender.disable()
+        self.logger.info("Multicast disabled")
+
+    def send_multicast(self, cluster_id: int, counter: int) -> None:
+        """
+        Send GET_DAQ_CLOCK_MULTICAST command via UDP multicast.
+
+        XCP 1.5 Spec:
+        - Frame (ETH framing): [LEN:WORD][CTR:WORD][0xF2][0xFA][CLUSTER_ID:WORD][COUNTER:BYTE]
+        - Port: 5557
+        - Address: 239.255.HIGH_BYTE.LOW_BYTE (derived from cluster_id)
+        - Response: Asynchronous EV_TIME_SYNC event on regular connection
+
+        Args:
+            cluster_id: 16-bit cluster identifier (Intel byte order)
+            counter: 8-bit counter for consistency checks
+        """
+        multicast_addr = self.cluster_id_to_multicast_address(cluster_id)
+        EthMulticastSender.validate_counter(counter)
+
+        if not self._multicast_sender.enabled:
+            # Auto-enable if not already enabled
+            self.enable_multicast(cluster_id)
+
+        if not self._multicast_sender.enabled:
+            raise RuntimeError("Multicast socket not available")
+
+        self._multicast_sender.send(self.framing, cluster_id, counter, DEFAULT_XCP_MULTICAST_PORT)
+        self.logger.debug(
+            f"GET_DAQ_CLOCK_MULTICAST sent: cluster={cluster_id:#06x}, counter={counter} -> "
+            f"{multicast_addr}:{DEFAULT_XCP_MULTICAST_PORT}"
+        )

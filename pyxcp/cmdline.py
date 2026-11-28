@@ -4,49 +4,75 @@ Parse (transport-layer specific) command line parameters
 and create a XCP master instance.
 """
 
+import argparse
 import warnings
-from dataclasses import dataclass
-from typing import List
 
-from pyxcp.config import create_application, reset_application  # noqa: F401
+from pyxcp.config import (  # noqa: F401
+    create_application,
+    get_application,
+    reset_application,
+)
 from pyxcp.master import Master
+from pyxcp.utils.cli import StrippingParser
 
 
 warnings.simplefilter("always")
 
 
-@dataclass
-class Option:
-    short_opt: str
-    long_opt: str = ""
-    dest: str = ""
-    help: str = ""
-    type: str = ""
-    default: str = ""
-
-
-class FakeParser:
-
-    options: List[Option] = []
-
-    def add_argument(self, short_opt: str, long_opt: str = "", dest: str = "", help: str = "", type: str = "", default: str = ""):
-        warnings.warn("Argument parser extension is currently not supported.", DeprecationWarning, 2)
-        self.options.append(Option(short_opt, long_opt, dest, help, type, default))
-
-
 class ArgumentParser:
-    def __init__(self, callout=None, *args, **kws):
-        self._parser = FakeParser()
-        if callout is not None:
-            warnings.warn("callout  argument is currently not supported.", DeprecationWarning, 2)
+    """Argument parser for pyXCP applications.
+
+    This class provides a way to add custom command-line arguments to pyXCP applications.
+    It also supports a callout function that will be called with the master instance and
+    the parsed arguments.
+    """
+
+    def __init__(self, user_parser=None, description=None, *args, **kws):
+        if isinstance(user_parser, argparse.ArgumentParser):
+            self._parser = StrippingParser(user_parser)
+            self._callout = None
+        else:
+            # Create a default parser. user_parser might be a callout function or None.
+            parser = argparse.ArgumentParser(description=description)
+            self._parser = StrippingParser(parser)
+            self._callout = user_parser
+        self._description = description
+        self.args = self._parser.parse_and_strip()
 
     def run(self, policy=None, transport_layer_interface=None):
-        application = create_application(self.parser.options)
+        """Create and configure a synchronous master instance.
+
+        Args:
+            policy: Optional policy to use for the master
+            transport_layer_interface: Optional transport layer interface to use
+
+        Returns:
+            A configured master instance
+        """
+        # Create the application with custom arguments and callout
+        application = get_application(options=[], callout=self._callout)
+
+        # Create the master instance
         master = Master(
             application.transport.layer, config=application, policy=policy, transport_layer_interface=transport_layer_interface
         )
+
+        # If there's a callout function, call it with the master and args
+        if application.callout is not None and hasattr(application, "custom_args"):
+            args = application.custom_args.get_args()
+            application.callout(master, args)
+
         return master
+
+    def async_run(self, policy=None, transport_layer_interface=None, executor=None):
+        """Create and configure an asynchronous master adapter."""
+        from pyxcp.master.async_master import AsyncMaster
+
+        return AsyncMaster(
+            self.run(policy=policy, transport_layer_interface=transport_layer_interface),
+            executor=executor,
+        )
 
     @property
     def parser(self):
-        return self._parser
+        return self._parser.parser

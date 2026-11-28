@@ -3,128 +3,50 @@ import abc
 import logging
 import threading
 from collections import deque
-from typing import Any, Dict, Optional, Set, Type
-
-import pyxcp.types as types
-from pyxcp.cpp_ext.cpp_ext import Timestamp, TimestampType
-from pyxcp.recorder import XcpLogFileWriter
+from typing import Any
 from pyxcp.timing import Timing
+from pyxcp import types
+
+from pyxcp.cpp_ext.cpp_ext import Timestamp, TimestampType
+from pyxcp.transport.transport_ext import (
+    FrameCategory,
+    FrameAcquisitionPolicy,
+    LegacyFrameAcquisitionPolicy,
+    NoOpPolicy,
+    XcpFraming,
+    XcpFramingConfig,
+    XcpTransportLayerType,  # noqa: F401
+    ChecksumType,  # noqa: F401
+)
 from pyxcp.utils import (
     CurrentDatetime,
-    flatten,
     hexDump,
     seconds_to_nanoseconds,
-    short_sleep,
 )
 
-from pyxcp.custom_patches.daqlist import DaqDataHandler
-
-
-class FrameAcquisitionPolicy:
-    """
-    Base class for all frame acquisition policies.
-
-    Parameters
-    ---------
-    filter_out: set or None
-        A set of frame types to filter out.
-        If None, all frame types are accepted for further processing.
-
-        Example: (FrameType.REQUEST, FrameType.RESPONSE, FrameType.EVENT, FrameType.SERV)
-                  ==> care only about DAQ frames.
-    """
-
-    def __init__(self, filter_out: Optional[Set[types.FrameCategory]] = None):
-        self._frame_types_to_filter_out = filter_out or set()
-
-    @property
-    def filtered_out(self) -> Set[types.FrameCategory]:
-        return self._frame_types_to_filter_out
-
-    def feed(self, frame_type: types.FrameCategory, counter: int, timestamp: float, payload: bytes) -> None:
-        pass
-
-    def finalize(self) -> None:
-        """
-        Finalize the frame acquisition policy (if required).
-        """
-        ...
-
-
-class NoOpPolicy(FrameAcquisitionPolicy):
-    """
-    No operation / do nothing policy.
-    """
-
-
-class LegacyFrameAcquisitionPolicy(FrameAcquisitionPolicy):
-    """Dequeue based frame acquisition policy.
-
-    Deprecated: Use only for compatibility reasons.
-    """
-
-    def __init__(self, filter_out: Optional[Set[types.FrameCategory]] = None) -> None:
-        super().__init__(filter_out)
-        self.reqQueue = deque()
-        self.resQueue = deque()
-        self.daqQueue = deque()
-        self.evQueue = deque()
-        self.servQueue = deque()
-        self.metaQueue = deque()
-        self.errorQueue = deque()
-        self.stimQueue = deque()
-        self.QUEUE_MAP = {
-            types.FrameCategory.CMD: self.reqQueue,
-            types.FrameCategory.RESPONSE: self.resQueue,
-            types.FrameCategory.EVENT: self.evQueue,
-            types.FrameCategory.SERV: self.servQueue,
-            types.FrameCategory.DAQ: self.daqQueue,
-            types.FrameCategory.METADATA: self.metaQueue,
-            types.FrameCategory.ERROR: self.errorQueue,
-            types.FrameCategory.STIM: self.stimQueue,
-        }
-
-    def feed(self, frame_type: types.FrameCategory, counter: int, timestamp: int, payload: bytes) -> None:
-        if frame_type not in self.filtered_out:
-            queue = self.QUEUE_MAP.get(frame_type)
-            if queue is not None:
-                queue.append((counter, timestamp, payload))
-
-
-class FrameRecorderPolicy(FrameAcquisitionPolicy):
-    """Frame acquisition policy that records frames."""
-
-    def __init__(
-        self,
-        file_name: str,
-        filter_out: Optional[Set[types.FrameCategory]] = None,
-        prealloc: int = 10,
-        chunk_size: int = 1,
-    ) -> None:
-        super().__init__(filter_out)
-        self.recorder = XcpLogFileWriter(file_name, prealloc=prealloc, chunk_size=chunk_size)
-
-    def feed(self, frame_type: types.FrameCategory, counter: int, timestamp: int, payload: bytes) -> None:
-        if frame_type not in self.filtered_out:
-            self.recorder.add_frame(frame_type, counter, timestamp, payload)
-
-    def finalize(self) -> None:
-        self.recorder.finalize()
-
-
-class StdoutPolicy(FrameAcquisitionPolicy):
-    """Frame acquisition policy that prints frames to stdout."""
-
-    def __init__(self, filter_out: Optional[Set[types.FrameCategory]] = None) -> None:
-        super().__init__(filter_out)
-
-    def feed(self, frame_type: types.FrameCategory, counter: int, timestamp: int, payload: bytes) -> None:
-        if frame_type not in self.filtered_out:
-            print(f"{frame_type.name:8} {counter:6}  {timestamp:8d} {hexDump(payload)}")
+from pyxcp.custom_patches.daqlist import DaqDataHandler  # SaxElectronics fork: DAQ sample handling
 
 
 class EmptyFrameError(Exception):
     """Raised when an empty frame is received."""
+
+
+def parse_header_format(header_format: str) -> tuple:
+    """SxI and USB framing is configurable."""
+    if header_format == "HEADER_LEN_BYTE":
+        return 1, 0, 0
+    elif header_format == "HEADER_LEN_CTR_BYTE":
+        return 1, 1, 0
+    elif header_format == "HEADER_LEN_FILL_BYTE":
+        return 1, 0, 1
+    elif header_format == "HEADER_LEN_WORD":
+        return 2, 0, 0
+    elif header_format == "HEADER_LEN_CTR_WORD":
+        return 2, 2, 0
+    elif header_format == "HEADER_LEN_FILL_WORD":
+        return 2, 0, 2
+    else:
+        raise ValueError(f"Invalid header format: {header_format}")
 
 
 class BaseTransport(metaclass=abc.ABCMeta):
@@ -139,21 +61,41 @@ class BaseTransport(metaclass=abc.ABCMeta):
 
     """
 
-    def __init__(self, config, policy: Optional[FrameAcquisitionPolicy] = None, transport_layer_interface: Optional[Any] = None):
+    DAQ_TIMEOUT_EXTENSION_FACTOR: int = 3
+
+    def __init__(
+        self,
+        config,
+        framing_config: XcpFramingConfig,
+        policy: FrameAcquisitionPolicy | None = None,
+        transport_layer_interface: Any | None = None,
+    ):
         self.has_user_supplied_interface: bool = transport_layer_interface is not None
-        self.transport_layer_interface: Optional[Any] = transport_layer_interface
+        self.transport_layer_interface: Any | None = transport_layer_interface
         self.parent = None
-        self.policy: FrameAcquisitionPolicy = policy or LegacyFrameAcquisitionPolicy()
+        self.framing = XcpFraming(framing_config)
+        self.policy: FrameAcquisitionPolicy = policy or NoOpPolicy(filtered_out=None)
         self.closeEvent: threading.Event = threading.Event()
+
+        # Emit deprecation warning if LegacyFrameAcquisitionPolicy is explicitly used
+        if isinstance(policy, LegacyFrameAcquisitionPolicy):
+            import warnings
+
+            warnings.warn(
+                "LegacyFrameAcquisitionPolicy is deprecated and has unbounded memory growth. "
+                "Consider using FrameRecorderPolicy, StdoutPolicy, or a custom FrameAcquisitionPolicy. "
+                "See documentation for migration guide.",
+                DeprecationWarning,
+                stacklevel=3,
+            )
 
         self.command_lock: threading.Lock = threading.Lock()
         self.policy_lock: threading.Lock = threading.Lock()
 
-        self.logger = logging.getLogger("PyXCP")
-        self._debug: bool = self.logger.level == 10
+        self.logger = logging.getLogger("pyxcp.transport")
+        self._debug: bool = self.logger.getEffectiveLevel() <= logging.DEBUG
         if transport_layer_interface:
             self.logger.info(f"Transport - User Supplied Transport-Layer Interface: '{transport_layer_interface!s}'")
-        self.counter_send: int = 0
         self.counter_received: int = -1
         self.create_daq_timestamps: bool = config.create_daq_timestamps
         self.timestamp = Timestamp(TimestampType.ABSOLUTE_TS)
@@ -163,21 +105,43 @@ class BaseTransport(metaclass=abc.ABCMeta):
         self.timer_restart_event: threading.Event = threading.Event()
         self.timing: Timing = Timing()
         self.resQueue: deque = deque()
-        self.daqQueue = deque()
-        self.evQueue = deque()
-        self.servQueue = deque()
+        self.resQueue_condition: threading.Condition = threading.Condition()
+        # SaxElectronics fork: raw DAQ frame queue + per-DAQ-list sample handler.
+        self.daqQueue: deque = deque()
+        self.evQueue: deque = deque()
+        self.servQueue: deque = deque()
+        self.daq_data_handler = DaqDataHandler()
         self.listener: threading.Thread = threading.Thread(
             target=self.listen,
             args=(),
             kwargs={},
+            daemon=True,
         )
-        self.first_daq_timestamp: Optional[int] = None
+
+        self.first_daq_timestamp: int | None = None
         # self.timestamp_origin = self.timestamp.value
         # self.datetime_origin = datetime.fromtimestamp(self.timestamp_origin)
         self.pre_send_timestamp: int = self.timestamp.value
         self.post_send_timestamp: int = self.timestamp.value
         self.recv_timestamp: int = self.timestamp.value
-        self.daq_data_handler = DaqDataHandler()  # DAQ data handler instance
+
+        # Frame counters for diagnostics
+        self.frames_sent = 0
+        self.frames_received = 0
+        self.last_command_sent = None
+
+        # Ring buffer for last PDUs to aid diagnostics on failures
+        try:
+            from collections import deque as _dq
+
+            self._last_pdus = _dq(maxlen=200)
+        except Exception:
+            self._last_pdus = []
+
+        # XCP 1.5 Event Handler Chain (Chain-of-Responsibility)
+        from pyxcp.events import create_default_event_chain
+
+        self.event_handler = create_default_event_chain(self)
 
     def __del__(self) -> None:
         self.finish_listener()
@@ -191,8 +155,13 @@ class BaseTransport(metaclass=abc.ABCMeta):
     def close(self) -> None:
         """Close the transport-layer connection and event-loop."""
         self.finish_listener()
-        if self.listener.is_alive():
-            self.listener.join()
+        # Optimized: reduced from 2.0s to 0.5s timeout since listener now uses
+        # 0.1s recv() timeout and should exit quickly when closeEvent is set
+        try:
+            if self.listener.is_alive():
+                self.listener.join(timeout=0.5)
+        except Exception:  # nosec
+            pass  # Listener thread cleanup failure is non-critical
         self.close_connection()
 
     @abc.abstractmethod
@@ -200,18 +169,49 @@ class BaseTransport(metaclass=abc.ABCMeta):
         pass
 
     def get(self):
-        """Get an item from a deque considering a timeout condition."""
+        """Get an item from resQueue with blocking wait and timeout."""
         start: int = self.timestamp.value
-        while not self.resQueue:
-            if self.timer_restart_event.is_set():
-                start: int = self.timestamp.value
-                self.timer_restart_event.clear()
-            if self.timestamp.value - start > self.timeout:
-                raise EmptyFrameError
-            short_sleep()
-        item = self.resQueue.popleft()
-        # print("Q", item)
-        return item
+        timeout_ns: int = self.timeout
+        # DAQ traffic may extend the wait, but never beyond this absolute deadline.
+        hard_deadline: int = start + timeout_ns * self.DAQ_TIMEOUT_EXTENSION_FACTOR
+        extended = False
+
+        with self.resQueue_condition:
+            while not self.resQueue:
+                now = self.timestamp.value
+                if self.timer_restart_event.is_set():
+                    self.timer_restart_event.clear()
+                    if now < hard_deadline:
+                        start = now
+                        if not extended:
+                            extended = True
+                            self.logger.warning("Response wait extended by DAQ traffic; hard limit applies")
+
+                if now >= hard_deadline:
+                    self.logger.warning(
+                        f"No response within {self.DAQ_TIMEOUT_EXTENSION_FACTOR}x timeout while DAQ traffic keeps flowing "
+                        "(response possibly delayed behind backlog or dropped)"
+                    )
+                    raise EmptyFrameError
+
+                elapsed = now - start
+                if elapsed > timeout_ns:
+                    raise EmptyFrameError
+
+                # Calculate remaining timeout in seconds for wait()
+                remaining_ns = timeout_ns - elapsed
+                remaining_sec = remaining_ns / 1_000_000_000.0
+
+                # Wait for notification or timeout
+                # Use a small max timeout to check timer_restart_event periodically
+                wait_time = min(remaining_sec, 0.1)
+                if not self.resQueue_condition.wait(timeout=wait_time):
+                    # Timeout occurred, loop will check timeout condition
+                    continue
+
+            # Item is available
+            item = self.resQueue.popleft()
+            return item
 
     @property
     def start_datetime(self) -> int:
@@ -226,9 +226,14 @@ class BaseTransport(metaclass=abc.ABCMeta):
     def start_listener(self):
         if self.listener.is_alive():
             self.finish_listener()
-            self.listener.join()
+            # Optimized: reduced from 2.0s to 0.5s timeout
+            self.listener.join(timeout=0.5)
 
-        self.listener = threading.Thread(target=self.listen)
+        # Ensure the close event is cleared before starting a new listener thread.
+        if hasattr(self, "closeEvent"):
+            self.closeEvent.clear()
+
+        self.listener = threading.Thread(target=self.listen, daemon=True)
         self.listener.start()
 
     def finish_listener(self):
@@ -240,15 +245,25 @@ class BaseTransport(metaclass=abc.ABCMeta):
             frame = self._prepare_request(cmd, *data)
             self.timing.start()
             with self.policy_lock:
-                self.policy.feed(types.FrameCategory.CMD, self.counter_send, self.timestamp.value, frame)
+                self.policy.feed(FrameCategory.CMD, self.framing.counter_send, self.timestamp.value, frame)
+
+            # Track command for diagnostics
+            self.last_command_sent = cmd
+            self.frames_sent += 1
+
             self.send(frame)
             try:
                 xcpPDU = self.get()
+                self.frames_received += 1
             except EmptyFrameError:
                 if not ignore_timeout:
-                    MSG = f"Response timed out (timeout={self.timeout / 1_000_000_000}s)"
+                    # Build enhanced timeout message with diagnostics
+                    MSG = self._build_timeout_message(cmd)
                     with self.policy_lock:
-                        self.policy.feed(types.FrameCategory.METADATA, self.counter_send, self.timestamp.value, bytes(MSG, "ascii"))
+                        self.policy.feed(
+                            FrameCategory.METADATA, self.framing.counter_send, self.timestamp.value, bytes(MSG, "utf8")
+                        ) if self._diagnostics_enabled() else ""
+                    self.logger.debug("XCP request timeout", extra={"event": "timeout", "command": cmd.name})
                     raise types.XcpTimeoutError(MSG) from None
                 else:
                     self.timing.stop()
@@ -257,7 +272,7 @@ class BaseTransport(metaclass=abc.ABCMeta):
             pid = types.Response.parse(xcpPDU).type
             if pid == "ERR" and cmd.name != "SYNCH":
                 with self.policy_lock:
-                    self.policy.feed(types.FrameCategory.ERROR, self.counter_received, self.timestamp.value, xcpPDU[1:])
+                    self.policy.feed(FrameCategory.ERROR, self.counter_received, self.timestamp.value, xcpPDU[1:])
                 err = types.XcpError.parse(xcpPDU[1:])
                 raise types.XcpResponseError(err)
             return xcpPDU[1:]
@@ -284,13 +299,13 @@ class BaseTransport(metaclass=abc.ABCMeta):
                 err = types.XcpError.parse(xcpPDU[1:])
                 raise types.XcpResponseError(err)
         with self.command_lock:
-            if isinstance(*data, list):
+            if isinstance(data, list):
                 data = data[0]  # C++ interfacing.
             frame = self._prepare_request(cmd, *data)
             with self.policy_lock:
                 self.policy.feed(
-                    types.FrameCategory.CMD if int(cmd) >= 0xC0 else types.FrameCategory.STIM,
-                    self.counter_send,
+                    FrameCategory.CMD if int(cmd) >= 0xC0 else FrameCategory.STIM,
+                    self.framing.counter_send,
                     self.timestamp.value,
                     frame,
                 )
@@ -303,19 +318,7 @@ class BaseTransport(metaclass=abc.ABCMeta):
         if self._debug:
             self.logger.debug(cmd.name)
         self.parent._setService(cmd)
-
-        cmd_len = cmd.bit_length() // 8  # calculate bytes needed for cmd
-        packet = bytes(flatten(cmd.to_bytes(cmd_len, "big"), data))
-
-        header = self.HEADER.pack(len(packet), self.counter_send)
-        self.counter_send = (self.counter_send + 1) & 0xFFFF
-
-        frame = header + packet
-
-        remainder = len(frame) % self.alignment
-        if remainder:
-            frame += b"\0" * (self.alignment - remainder)
-
+        frame = self.framing.prepare_request(cmd, *data)
         if self._debug:
             self.logger.debug(f"-> {hexDump(frame)}")
         return frame
@@ -341,14 +344,33 @@ class BaseTransport(metaclass=abc.ABCMeta):
         """
         block_response = b""
         start = self.timestamp.value
+        timeout_ns = self.timeout
+
         while len(block_response) < length_required:
-            if len(self.resQueue):
-                partial_response = self.resQueue.popleft()
-                block_response += partial_response[1:]
-            else:
-                if self.timestamp.value - start > self.timeout:
-                    raise types.XcpTimeoutError("Response timed out [block_receive].") from None
-                short_sleep()
+            with self.resQueue_condition:
+                # Check if data is available
+                if len(self.resQueue):
+                    partial_response = self.resQueue.popleft()
+                    block_response += partial_response[1:]
+                    continue
+
+                # No data available, check timeout
+                elapsed = self.timestamp.value - start
+                if elapsed > timeout_ns:
+                    waited = elapsed / 1e9
+                    msg = f"Response timed out [block_receive]: received {len(block_response)} of {length_required} bytes"
+                    msg += f" after {waited:.3f}s"
+                    msg += f"\nFrames sent: {self.frames_sent}, received: {self.frames_received}"
+                    msg += f"\nTry: c.Transport.timeout = {(timeout_ns / 1_000_000_000) * 2:.1f}  # Increase timeout"
+                    self.logger.debug("XCP block_receive timeout", extra={"event": "timeout"})
+                    raise types.XcpTimeoutError(msg) from None
+
+                # Wait for data with remaining timeout
+                remaining_ns = timeout_ns - elapsed
+                remaining_sec = remaining_ns / 1_000_000_000.0
+                wait_time = min(remaining_sec, 0.1)
+                self.resQueue_condition.wait(timeout=wait_time)
+
         return block_response
 
     @abc.abstractmethod
@@ -360,43 +382,67 @@ class BaseTransport(metaclass=abc.ABCMeta):
         """Does the actual connection shutdown.
         Needs to be implemented by any sub-class.
         """
-        pass
 
     @abc.abstractmethod
     def listen(self):
         pass
 
     def process_event_packet(self, packet):
-        packet = packet[1:]
-        ev_type = packet[0]
-        self.logger.debug(f"EVENT-PACKET: {hexDump(packet)}")
-        if ev_type == types.Event.EV_CMD_PENDING:
-            self.timer_restart_event.set()
+        """
+        Process XCP event packet using Chain-of-Responsibility pattern.
+
+        XCP 1.5: Events are dispatched through a handler chain that can be
+        customized per transport or application needs.
+        """
+        # Extract event code (packet[0] = 0xFD, packet[1] = event code)
+        if len(packet) < 2:
+            self.logger.warning(f"Event packet too short: {hexDump(packet)}")
+            return
+
+        event_code = packet[1]
+        self.logger.debug(f"EVENT-PACKET: Code={event_code:#x} {hexDump(packet)}")
+
+        # Dispatch through handler chain
+        handled = self.event_handler.process(event_code, packet)
+
+        if not handled:
+            self.logger.warning(f"Unhandled event code {event_code:#x}: {hexDump(packet)}")
 
     def process_response(self, response: bytes, length: int, counter: int, recv_timestamp: int) -> None:
-        if counter == self.counter_received:
-            self.logger.warning(f"Duplicate message counter {counter} received from the XCP slave")
-            if self._debug:
-                self.logger.debug(f"<- L{length} C{counter} {hexDump(response[:512])}")
-            return
-        self.counter_received = counter
+        # Important: determine PID first so duplicate counter handling can be applied selectively.
         pid = response[0]
+
         if pid >= 0xFC:
+            # Do not drop RESPONSE/EVENT/SERV frames even if the transport counter repeats.
+            # Some slaves may reuse the counter while DAQ traffic is active, and we must not lose
+            # command responses; otherwise request() can stall until timeout.
             if self._debug:
                 self.logger.debug(f"<- L{length} C{counter} {hexDump(response)}")
+            self.counter_received = counter
             if pid >= 0xFE:
-                self.resQueue.append(response)
+                # Trim response to actual length to remove padding (e.g., CAN 0xAA padding)
+                # Issue #205: CAN-FD with max_dlc_required pads frames, causing parsers
+                # to interpret padding bytes as data (e.g., 0xAA read as maxCto=170)
+                with self.resQueue_condition:
+                    self.resQueue.append(response[:length])
+                    self.resQueue_condition.notify()
                 with self.policy_lock:
-                    self.policy.feed(types.FrameCategory.RESPONSE, self.counter_received, self.timestamp.value, response)
+                    self.policy.feed(FrameCategory.RESPONSE, self.counter_received, self.timestamp.value, response[:length])
                 self.recv_timestamp = recv_timestamp
             elif pid == 0xFD:
-                self.process_event_packet(response)
+                self.process_event_packet(response[:length])
                 with self.policy_lock:
-                    self.policy.feed(types.FrameCategory.EVENT, self.counter_received, self.timestamp.value, response)
+                    self.policy.feed(FrameCategory.EVENT, self.counter_received, self.timestamp.value, response[:length])
             elif pid == 0xFC:
                 with self.policy_lock:
-                    self.policy.feed(types.FrameCategory.SERV, self.counter_received, self.timestamp.value, response)
+                    self.policy.feed(FrameCategory.SERV, self.counter_received, self.timestamp.value, response[:length])
         else:
+            # DAQ traffic: Some transports reuse or do not advance the counter for DAQ frames.
+            # Do not drop DAQ frames on duplicate counters to avoid losing measurements.
+            if counter == self.counter_received:
+                self.logger.debug(f"Duplicate message counter {counter} received (DAQ) - not dropping")
+                # Fall through and process the frame as usual.
+            self.counter_received = counter
             if self._debug:
                 self.logger.debug(f"<- L{length} C{counter} ODT_Data[0:8] {hexDump(response[:8])}")
             if self.first_daq_timestamp is None:
@@ -405,10 +451,120 @@ class BaseTransport(metaclass=abc.ABCMeta):
                 timestamp = recv_timestamp
             else:
                 timestamp = 0
+            self.timer_restart_event.set()
             with self.policy_lock:
-                self.policy.feed(types.FrameCategory.DAQ, self.counter_received, timestamp, response)
-                self.daqQueue.append((response, self.counter_received, length, timestamp))
-                self.daq_data_handler._process_daq_data_simple(response)
+                self.policy.feed(FrameCategory.DAQ, self.counter_received, timestamp, response[:length])
+                # SaxElectronics fork: keep raw DAQ frames and sort them per DAQ list.
+                self.daqQueue.append((response[:length], self.counter_received, length, timestamp))
+                self.daq_data_handler._process_daq_data_simple(response[:length])
+
+    def _build_diagnostics_dump(self) -> str:
+        import json as _json
+
+        # transport params - use getattr with defaults for robustness
+        frames_sent = getattr(self, "frames_sent", 0)
+        frames_received = getattr(self, "frames_received", 0)
+        last_cmd = getattr(self, "last_command_sent", None)
+
+        tp = {
+            "transport": self.__class__.__name__,
+            "frames_sent": frames_sent,
+            "frames_received": frames_received,
+            "last_command": last_cmd.name if last_cmd else None,
+        }
+        cfg = getattr(self, "config", None)
+        # Extract common Eth/Can fields when available
+        for key in (
+            "host",
+            "port",
+            "protocol",
+            "ipv6",
+            "bind_to_address",
+            "bind_to_port",
+            "fd",
+            "bitrate",
+            "data_bitrate",
+            "can_id_master",
+            "can_id_slave",
+        ):
+            if cfg is not None and hasattr(cfg, key):
+                try:
+                    tp[key] = getattr(cfg, key)
+                except Exception:
+                    pass  # nosec
+        last_n = 20
+        try:
+            app = getattr(self.config, "parent", None)
+            app = getattr(app, "parent", None)
+            if app is not None and hasattr(app, "general") and hasattr(app.general, "diagnostics_last_pdus"):
+                last_n = int(app.general.diagnostics_last_pdus or last_n)
+        except Exception:
+            pass  # nosec
+        pdus = list(self._last_pdus)[-last_n:]
+        payload = {
+            "transport_params": tp,
+            "last_pdus": pdus,
+        }
+        try:
+            body = _json.dumps(payload, ensure_ascii=False, default=str, indent=2)
+        except Exception:
+            body = str(payload)
+        # Add a small header to explain what follows
+        header = "--- Diagnostics (for troubleshooting) ---"
+        return f"{header}\n{body}"
+
+    def _build_timeout_message(self, cmd) -> str:
+        """Build enhanced timeout error message with diagnostics and troubleshooting hints."""
+        timeout_sec = self.timeout / 1_000_000_000
+
+        # Count received frames since connection
+        received_count = self.frames_received
+
+        # Build base message
+        parts = [
+            f"Response timed out after {timeout_sec:.1f}s for command {cmd.name}.",
+            f"Frames sent: {self.frames_sent}, received: {received_count}.",
+        ]
+
+        # Add specific troubleshooting hints based on transport type
+        transport_name = self.__class__.__name__.lower()
+
+        if received_count == 0:
+            parts.append("No responses received - check:")
+            if "can" in transport_name:
+                parts.append("  1. ECU powered and connected?")
+                parts.append("  2. CAN termination (120Ω) present?")
+                parts.append("  3. CAN IDs correct (check A2L file)?")
+                parts.append("  4. CAN bitrate matches ECU?")
+            elif "eth" in transport_name:
+                parts.append("  1. ECU powered and network cable connected?")
+                parts.append("  2. IP address and port correct?")
+                parts.append("  3. Firewall blocking connection?")
+                parts.append("  4. ECU in correct mode (measurement vs bootloader)?")
+            else:
+                parts.append("  1. ECU powered and connected?")
+                parts.append("  2. Transport parameters correct?")
+                parts.append("  3. ECU in correct mode?")
+        else:
+            parts.append("Some responses received - possible:")
+            parts.append("  1. Timeout too short for this command")
+            parts.append("  2. ECU overloaded (reduce DAQ rate)")
+            parts.append("  3. Intermittent connection issue")
+
+        parts.append(f"\nTry: c.Transport.timeout = {timeout_sec * 2:.1f}  # Increase timeout")
+
+        return "\n".join(parts)
+
+    def _diagnostics_enabled(self) -> bool:
+        try:
+            app = getattr(self.config, "parent", None)
+            app = getattr(app, "parent", None)
+            if app is not None and hasattr(app, "general"):
+                return bool(getattr(app.general, "diagnostics_on_failure", True))
+        except Exception:
+            return True
+        return True
+
     # @abc.abstractproperty
     # @property
     # def transport_layer_interface(self) -> Any:
@@ -417,6 +573,7 @@ class BaseTransport(metaclass=abc.ABCMeta):
     # @transport_layer_interface.setter
     # def transport_layer_interface(self, value: Any) -> None:
     #    self._transport_layer_interface = value
+
 
 def create_transport(name: str, *args, **kws) -> BaseTransport:
     """Factory function for transports.
@@ -428,13 +585,13 @@ def create_transport(name: str, *args, **kws) -> BaseTransport:
     name = name.lower()
     transports = available_transports()
     if name in transports:
-        transport_class: Type[BaseTransport] = transports[name]
+        transport_class: type[BaseTransport] = transports[name]
     else:
         raise ValueError(f"{name!r} is an invalid transport -- please choose one of [{' | '.join(transports.keys())}].")
     return transport_class(*args, **kws)
 
 
-def available_transports() -> Dict[str, Type[BaseTransport]]:
+def available_transports() -> dict[str, type[BaseTransport]]:
     """List all subclasses of :class:`BaseTransport`.
 
     Returns

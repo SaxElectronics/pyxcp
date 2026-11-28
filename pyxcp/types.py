@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 import enum
 from collections import namedtuple
+from dataclasses import dataclass
 
 import construct
 from construct import (
@@ -55,6 +56,12 @@ class XcpTimeoutError(Exception):
     """
     Timeout while waiting for a response occured.
     """
+
+
+class DaqPackedModeType(enum.IntEnum):
+    NOT_PACKED = 0
+    ELEMENT_GROUPED = 1
+    EVENT_GROUPED = 2
 
 
 class XcpGetIdType(enum.IntEnum):
@@ -280,6 +287,11 @@ class TransportLayerCommands(enum.IntEnum):
     GET_DAQ_ID = 0xFE
     SET_DAQ_ID = 0xFD
 
+    # Ethernet
+    GET_SLAVE_ID_EXTENDED = 0xFD
+    SET_SLAVE_IP_ADDRESS = 0xFC
+    GET_DAQ_CLOCK_MULTICAST = 0xFA
+
     # Flexray
     FLX_ASSIGN = 0xFF
     FLX_ACTIVATE = 0xFE
@@ -323,12 +335,13 @@ XcpError = Enum(
 
 
 class Event(enum.IntEnum):
-    """XCP Event Codes"""
+    """XCP Event Codes (XCP 1.5 Specification)"""
 
     EV_RESUME_MODE = 0x00
     EV_CLEAR_DAQ = 0x01
     EV_STORE_DAQ = 0x02
     EV_STORE_CAL = 0x03
+    # 0x04 reserved
     EV_CMD_PENDING = 0x05
     EV_DAQ_OVERLOAD = 0x06
     EV_SESSION_TERMINATED = 0x07
@@ -336,6 +349,7 @@ class Event(enum.IntEnum):
     EV_STIM_TIMEOUT = 0x09
     EV_SLEEP = 0x0A
     EV_WAKE_UP = 0x0B
+    EV_ECU_STATE_CHANGE = 0x0C
     EV_USER = 0xFE
     EV_TRANSPORT = 0xFF
 
@@ -417,17 +431,18 @@ GetVersionResponse = Struct(
 SessionStatus = BitStruct(
     "resume" / Flag,
     "daqRunning" / Flag,
-    Padding(2),
+    Padding(1),
+    "DaqCfgLost" / Flag,
     "clearDaqRequest" / Flag,
     "storeDaqRequest" / Flag,
-    Padding(1),
+    "calPagCfgLost" / Flag,
     "storeCalRequest" / Flag,
 )
 
 GetStatusResponse = Struct(
     "sessionStatus" / SessionStatus,
     "resourceProtectionStatus" / ResourceType,
-    Padding(1),
+    "stateNumber" / Int8ul,
     "sessionConfiguration" / Int16u,
 )
 
@@ -530,6 +545,93 @@ PageProperties = BitStruct(
     "ecuAccessWithoutXcp" / Flag,
 )
 
+
+@dataclass
+class PagePropertiesInfo:
+    """Decoded page-property flags returned by GET_PAGE_INFO.
+
+    ECU_ACCESS flags
+    ----------------
+    ecu_access_with_xcp : bool
+        ECU can access this page even while the XCP master is also accessing it.
+    ecu_access_without_xcp : bool
+        ECU can access this page only when the XCP master is NOT accessing it.
+
+    XCP_READ_ACCESS flags
+    ---------------------
+    xcp_read_access_with_ecu : bool
+        XCP master can *read* from this page even while the ECU is also accessing it.
+    xcp_read_access_without_ecu : bool
+        XCP master can *read* from this page only when the ECU is NOT accessing it.
+
+    XCP_WRITE_ACCESS flags
+    ----------------------
+    xcp_write_access_with_ecu : bool
+        XCP master can *write* to this page even while the ECU is also accessing it.
+    xcp_write_access_without_ecu : bool
+        XCP master can *write* to this page only when the ECU is NOT accessing it.
+    """
+
+    ecu_access_with_xcp: bool
+    ecu_access_without_xcp: bool
+    xcp_read_access_with_ecu: bool
+    xcp_read_access_without_ecu: bool
+    xcp_write_access_with_ecu: bool
+    xcp_write_access_without_ecu: bool
+
+    @classmethod
+    def from_raw(cls, raw) -> "PagePropertiesInfo":
+        """Build a :class:`PagePropertiesInfo` from a construct-parsed *PageProperties* container."""
+        return cls(
+            ecu_access_with_xcp=bool(raw.ecuAccessWithXcp),
+            ecu_access_without_xcp=bool(raw.ecuAccessWithoutXcp),
+            xcp_read_access_with_ecu=bool(raw.xcpReadAccessWithEcu),
+            xcp_read_access_without_ecu=bool(raw.xcpReadAccessWithoutEcu),
+            xcp_write_access_with_ecu=bool(raw.xcpWriteAccessWithEcu),
+            xcp_write_access_without_ecu=bool(raw.xcpWriteAccessWithoutEcu),
+        )
+
+    # ------------------------------------------------------------------
+    # Convenience helpers
+    # ------------------------------------------------------------------
+
+    @property
+    def ecu_access(self) -> bool:
+        """True if the ECU can access the page at all (with or without XCP)."""
+        return self.ecu_access_with_xcp or self.ecu_access_without_xcp
+
+    @property
+    def xcp_read_access(self) -> bool:
+        """True if the XCP master can read from the page at all."""
+        return self.xcp_read_access_with_ecu or self.xcp_read_access_without_ecu
+
+    @property
+    def xcp_write_access(self) -> bool:
+        """True if the XCP master can write to the page at all."""
+        return self.xcp_write_access_with_ecu or self.xcp_write_access_without_ecu
+
+
+@dataclass
+class PageInfo:
+    """Return value of :meth:`~pyxcp.master.Master.getPageInfo`.
+
+    Attributes
+    ----------
+    properties : PagePropertiesInfo
+        Decoded boolean access flags for this page.
+    init_segment : int
+        Number of the initialisation segment for this page.
+    """
+
+    properties: PagePropertiesInfo
+    init_segment: int
+
+
+GetPageInfoResponse = Struct(
+    "properties" / PageProperties,
+    "initSegment" / Int8ul,
+)
+
 DaqProperties = BitStruct(
     "overloadEvent" / Flag,
     "overloadMsb" / Flag,
@@ -616,11 +718,6 @@ DaqElement = Struct(
     Padding(1),
 )
 
-GetDaqClockResponse = Struct(
-    Padding(3),
-    "timestamp" / Int32u,
-)
-
 DaqPackedMode = Enum(Int8ul, NONE=0, ELEMENT_GROUPED=1, EVENT_GROUPED=2)
 
 GetDaqPackedModeResponse = Struct(
@@ -693,6 +790,20 @@ DaqListProperties = BitStruct(
     "predefined" / Flag,
 )
 
+# Bitfeld für timestamp_mode (Packed DAQ)
+DaqPackedTimestampMode = BitStruct(
+    Padding(5),
+    "ts_size" / BitsInteger(2),  # 00=1B, 01=2B, 1x=4B
+    "ts_present" / Flag,  # Bit 0
+)
+
+GetDaqPackedModeResponse = Struct(
+    "daq_packed_mode" / Enum(Int8ul, NOT_PACKED=0, ELEMENT_GROUPED=1, EVENT_GROUPED=2),
+    "timestamp_mode" / DaqPackedTimestampMode,
+    "sample_count" / Int16ul,
+)
+
+
 GetDaqListInfoResponse = Struct(
     "daqListProperties" / DaqListProperties,
     "maxOdt" / Int8ul,
@@ -743,9 +854,58 @@ GetEventChannelInfoResponse = Struct(
     "eventChannelPriority" / Int8ul,
 )
 
+GetSlaveIdStatus = BitStruct(
+    Padding(3),
+    "slv_id_ext_supported" / Flag,
+    "slv_availability" / Flag,
+    "ip_version" / Flag,
+    "ip_transport_protocol_ii" / Flag,
+    "ip_transport_protocol_i" / Flag,
+)
+
+GetSlaveIdExtendedStatus = BitStruct(
+    Padding(4),
+    "slv_availability" / Flag,
+    "ip_version" / Flag,
+    "ip_transport_protocol_ii" / Flag,
+    "ip_transport_protocol_i" / Flag,
+)
+
 GetSlaveIdResponse = Struct(
     "magic" / Bytes(3),
     "identifier" / Int32u,
+)
+
+GetSlaveIdEthResponse = Struct(
+    "ip_address" / Bytes(4),
+    Padding(12),
+    "port" / Int16ul,
+    "status" / GetSlaveIdStatus,
+    "resource" / ResourceType,
+    "length" / Int32u,
+    "identification" / Bytes(this.length),
+)
+
+GetSlaveIdExtendedResponse = Struct(
+    "ip_address" / Bytes(4),
+    Padding(12),
+    "port" / Int16ul,
+    "status" / GetSlaveIdExtendedStatus,
+    "resource" / ResourceType,
+    "length" / Int32u,
+    "identification" / Bytes(this.length),
+    "mac" / Bytes(6),
+    "remaining" / GreedyBytes,
+)
+
+SetSlaveIpAddressResponse = Struct(
+    "status" / Int8ul,
+    "mac" / Bytes(6),
+)
+
+SetSlaveIpAddressNegativeResponse = Struct(
+    "errorCode" / Int8ul,
+    "mac" / Bytes(6),
 )
 
 GetDaqIdResponse = Struct(
@@ -976,19 +1136,6 @@ EVENT_CHANNEL_TIME_UNIT_TO_EXP = {
 class XcpGetSeedMode(enum.IntEnum):
     FIRST_PART = 0
     REMAINING = 1
-
-
-class FrameCategory(enum.IntEnum):
-    """XCP frame categories."""
-
-    METADATA = 0
-    CMD = 1
-    RESPONSE = 2
-    ERROR = 3
-    EVENT = 4
-    SERV = 5
-    DAQ = 6
-    STIM = 7
 
 
 class TryCommandResult(enum.IntEnum):

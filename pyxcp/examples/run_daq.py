@@ -7,9 +7,7 @@ from pyxcp.cmdline import ArgumentParser
 from pyxcp.daq_stim import DaqList, DaqRecorder, DaqToCsv  # noqa: F401
 from pyxcp.types import XcpTimeoutError
 
-
-ap = ArgumentParser(description="DAQ test")
-
+ap = ArgumentParser(description="XCP DAQ list recorder")
 XCP_LITE = False
 
 #
@@ -129,14 +127,15 @@ else:
         ),
     ]
 
-daq_parser = DaqToCsv(DAQ_LISTS)  # Record to CSV file(s).
-# daq_parser = DaqRecorder(DAQ_LISTS, "run_daq", 2)  # Record to ".xmraw" file.
+args = ap.args
+
+# daq_parser = DaqToCsv(DAQ_LISTS)  # Record to CSV file(s).
+daq_parser = DaqRecorder(DAQ_LISTS, "run_daq_23052026_02", 8)  # Record to ".xmraw" file.
 
 with ap.run(policy=daq_parser) as x:
     try:
         x.connect()
     except XcpTimeoutError:
-        print("TO")
         sys.exit(2)
 
     if x.slaveProperties.optionalCommMode:
@@ -149,6 +148,7 @@ with ap.run(policy=daq_parser) as x:
     print("start DAQ lists.")
     daq_parser.start()  # Start DAQ lists.
 
+    # time.sleep(2.0 * 60.0)
     time.sleep(5.0 * 60.0)  # Run for 15 minutes.
 
     print("Stop DAQ....")

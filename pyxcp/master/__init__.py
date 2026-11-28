@@ -6,4 +6,7 @@
 
 .. [1] XCP Specification, Part 2 - Protocol Layer Specification
 """
+
 from .master import Master  # noqa: F401
+from .async_master import AsyncMaster  # noqa: F401
+from .calibration import Calibration  # noqa: F401
